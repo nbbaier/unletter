@@ -10,7 +10,6 @@
     "destroy": "alchemy destroy",
     "dev": "alchemy dev --stage dev",
     "fix": "ultracite fix",
-    "postinstall": "vibe-rules install cursor",
     "lint": "biome check .",
     "lint:fix": "biome check . --write",
     "test": "vitest run",
@@ -33,7 +32,6 @@
     "miniflare": "^5.20260908.0-alpha",
     "typescript": "^7.0.2",
     "ultracite": "7.11.0",
-    "vibe-rules": "^0.3.91",
     "vitest": "^5.0.0",
     "vitest-environment-miniflare": "^2.14.4",
     "wrangler": "^4.130.0"
