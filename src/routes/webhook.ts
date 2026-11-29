@@ -2,12 +2,12 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { worker } from "../../alchemy.run.ts";
 import {
-  evictExcessEmails,
   feedDeletingKey,
-  feedEvictedKey,
-  feedMemberKey,
+  invalidateFeedCache,
+  readLegacyEmailIds,
   rollbackInboundEmail,
 } from "../lib/feed-index.ts";
+import { publishFeedEmail, removeFeedEmail } from "../lib/identity.ts";
 import { extractWebViewLink } from "../lib/patterns.ts";
 import { jsonResponse } from "../lib/response.ts";
 import { sanitizeEmailContent } from "../lib/sanitize.ts";
@@ -86,11 +86,6 @@ async function publishInboundEmail(
   }
 
   const emailId = payload.email.id;
-  const evicted = await env.DATA.get(feedEvictedKey(feedId, emailId));
-  if (evicted) {
-    return jsonResponse({ duplicate: true, emailId, success: true });
-  }
-
   const existingEmail = await env.DATA.get(`email:${emailId}`);
   if (existingEmail) {
     const stored = JSON.parse(existingEmail) as StoredEmail;
@@ -102,11 +97,7 @@ async function publishInboundEmail(
     }
   }
 
-  const response = await commitInboundEmail(env, payload, feedId, emailId, {
-    email: existingEmail,
-    member: await env.DATA.get(feedMemberKey(feedId, emailId)),
-  });
-  return response;
+  return commitInboundEmail(env, payload, feedId, emailId, existingEmail);
 }
 
 async function commitInboundEmail(
@@ -114,31 +105,43 @@ async function commitInboundEmail(
   payload: InboundWebhookPayload,
   feedId: string,
   emailId: string,
-  existing: { email: string | null; member: string | null }
+  existingEmail: string | null
 ): Promise<Response> {
   const storedEmail = buildStoredEmail(payload, feedId, emailId);
-  await env.DATA.put(
-    feedMemberKey(feedId, emailId),
-    JSON.stringify({ timestamp: payload.email.receivedAt })
-  );
-  if (!existing.email) {
+  if (!existingEmail) {
     await env.DATA.put(`email:${emailId}`, JSON.stringify(storedEmail));
   }
+
+  const legacyIds = readLegacyEmailIds(
+    await env.DATA.get(`feed:${feedId}:emails`)
+  );
+  const published = await publishFeedEmail(
+    env.IDENTITY,
+    feedId,
+    emailId,
+    payload.email.receivedAt,
+    legacyIds
+  );
 
   const [feedAfterWrite, deletingAfterWrite] = await Promise.all([
     env.DATA.get(`feed:${feedId}`),
     env.DATA.get(feedDeletingKey(feedId)),
   ]);
   if (!feedAfterWrite || deletingAfterWrite) {
+    await removeFeedEmail(env.IDENTITY, feedId, emailId);
     await rollbackInboundEmail(env.DATA, feedId, emailId);
     return jsonResponse({ error: "Feed not found" }, 404);
   }
 
-  await evictExcessEmails(env.DATA, feedId);
-  await env.DATA.delete(`feed:${feedId}:rss`);
-  await env.DATA.delete(`feed:${feedId}:atom`);
+  await Promise.all(
+    published.evicted.map((evictedId) => env.DATA.delete(`email:${evictedId}`))
+  );
+  if (published.tombstoned) {
+    await env.DATA.delete(`email:${emailId}`);
+  }
+  await invalidateFeedCache(env.DATA, feedId);
 
-  if (existing.email && existing.member) {
+  if (published.duplicate) {
     return jsonResponse({ duplicate: true, emailId, success: true });
   }
   return jsonResponse({ emailId, success: true });

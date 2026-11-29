@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFeedEmailIds } from "../lib/feed-index.ts";
+import { releaseFeedSlot, reserveFeedSlot } from "../lib/identity.ts";
 import { handleLogin, handleSignup } from "../routes/auth.ts";
 import {
   handleCreateFeed,
@@ -14,7 +15,8 @@ import { createAuthHeaders, createMockEnv } from "./utils.ts";
 function createWebhookRequest(
   env: ReturnType<typeof createMockEnv>,
   emailId: string,
-  feedId: string
+  feedId: string,
+  receivedAt = "2026-03-01T00:00:00.000Z"
 ): Request {
   return new Request("http://localhost/api/webhook/inbound", {
     body: JSON.stringify({
@@ -28,7 +30,7 @@ function createWebhookRequest(
           htmlBody: `<p>${emailId}</p>`,
           textBody: emailId,
         },
-        receivedAt: "2026-03-01T00:00:00.000Z",
+        receivedAt,
         recipient: `${feedId}@${env.INBOUND_EMAIL_DOMAIN}`,
         subject: `Subject ${emailId}`,
         to: {
@@ -90,7 +92,7 @@ describe("inbound email lifecycle", () => {
 
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
-    const ids = await readFeedEmailIds(env.DATA, feedId);
+    const ids = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
     expect(ids).toEqual(expect.arrayContaining(["email-a", "email-b"]));
     expect(ids).toHaveLength(2);
 
@@ -129,7 +131,7 @@ describe("inbound email lifecycle", () => {
     );
 
     expect(response.status).toBe(200);
-    const ids = await readFeedEmailIds(env.DATA, feedId);
+    const ids = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
     expect(ids).toContain(emailId);
     const feed = await handleGetFeed(
       new Request(`http://localhost/feeds/${feedId}/rss`),
@@ -179,6 +181,115 @@ describe("inbound email lifecycle", () => {
     await expect(
       env.DATA.get(`feed:${feedId}:member:${emailId}`)
     ).resolves.toBeNull();
+    const ids = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
+    expect(ids).not.toContain(emailId);
+  });
+
+  it("keeps a retried legacy email in its original place", async () => {
+    const env = createMockEnv();
+    const feedId = "feed-legacy-order";
+    await seedFeed(env, feedId);
+    const legacy = Array.from({ length: 200 }, (_, index) => `legacy-${index}`);
+    await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(legacy));
+
+    const retry = await handleInboundWebhook(
+      createWebhookRequest(
+        env,
+        "legacy-199",
+        feedId,
+        "2026-01-01T00:00:00.000Z"
+      ),
+      env
+    );
+    const added = await handleInboundWebhook(
+      createWebhookRequest(
+        env,
+        "email-new",
+        feedId,
+        "2026-06-01T00:00:00.000Z"
+      ),
+      env
+    );
+
+    expect(retry.status).toBe(200);
+    expect(added.status).toBe(200);
+    const ids = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
+    expect(ids).toHaveLength(200);
+    expect(ids[0]).toBe("email-new");
+    expect(ids.at(-1)).toBe("legacy-198");
+    expect(ids).not.toContain("legacy-199");
+  });
+
+  it("does not list membership keys or cache a feed with a missing blob", async () => {
+    const env = createMockEnv();
+    const feedId = "feed-cache";
+    await seedFeed(env, feedId);
+    await env.DATA.put(
+      `feed:${feedId}:emails`,
+      JSON.stringify(["email-listed", "email-gap"])
+    );
+    await env.DATA.put(
+      "email:email-listed",
+      JSON.stringify({
+        feedId,
+        from: { email: "sender@example.com", name: "Sender" },
+        html: "<p>listed</p>",
+        id: "email-listed",
+        subject: "Listed",
+        text: "listed",
+        timestamp: "2026-03-01T00:00:00.000Z",
+      })
+    );
+    await Promise.all(
+      Array.from({ length: 40 }, (_, index) =>
+        Promise.all([
+          env.DATA.put(`feed:${feedId}:member:extra-${index}`, "{}"),
+          env.DATA.put(`feed:${feedId}:evicted:old-${index}`, "1"),
+        ])
+      )
+    );
+    let lists = 0;
+    const originalList = env.DATA.list.bind(env.DATA);
+    env.DATA.list = ((options?: { prefix?: string }) => {
+      lists += 1;
+      return originalList(options);
+    }) as typeof env.DATA.list;
+
+    const partial = await handleGetFeed(
+      new Request(`http://localhost/feeds/${feedId}/rss`),
+      env,
+      feedId,
+      "rss"
+    );
+
+    expect(lists).toBe(0);
+    expect(partial.headers.get("etag")).toContain("partial");
+    const cached = await env.DATA.list({ prefix: `feed:${feedId}:rss` });
+    expect(cached.keys).toHaveLength(0);
+    expect(await partial.text()).toContain("Listed");
+
+    await env.DATA.put(
+      "email:email-gap",
+      JSON.stringify({
+        feedId,
+        from: { email: "sender@example.com", name: "Sender" },
+        html: "<p>gap</p>",
+        id: "email-gap",
+        subject: "Gap",
+        text: "gap",
+        timestamp: "2026-02-01T00:00:00.000Z",
+      })
+    );
+    const complete = await handleGetFeed(
+      new Request(`http://localhost/feeds/${feedId}/rss`),
+      env,
+      feedId,
+      "rss"
+    );
+    expect(complete.status).toBe(200);
+    expect(complete.headers.get("etag")).not.toContain("partial");
+    const stored = await env.DATA.list({ prefix: `feed:${feedId}:rss` });
+    expect(stored.keys).toHaveLength(1);
   });
 });
 
@@ -311,6 +422,31 @@ describe("account and feed registration", () => {
       prefix: `user:${userId}:feed-item:`,
     });
     expect(listed.keys).toHaveLength(25);
+  });
+
+  it("does not restore a released feed slot from a stale known list", async () => {
+    const env = createMockEnv();
+    const userId = "user-quota";
+    const imported = await reserveFeedSlot(env.IDENTITY, userId, "feed-b", 2, [
+      "feed-a",
+    ]);
+    expect(imported.created).toBe(true);
+    expect(imported.count).toBe(2);
+
+    await releaseFeedSlot(env.IDENTITY, userId, "feed-a");
+    const reserved = await reserveFeedSlot(env.IDENTITY, userId, "feed-c", 2, [
+      "feed-a",
+      "feed-b",
+    ]);
+    expect(reserved.created).toBe(true);
+    expect(reserved.count).toBe(2);
+
+    const blocked = await reserveFeedSlot(env.IDENTITY, userId, "feed-d", 2, [
+      "feed-b",
+      "feed-c",
+    ]);
+    expect(blocked.created).toBe(false);
+    expect(blocked.full).toBe(true);
   });
 
   it("registers one account when two signups overlap", async () => {

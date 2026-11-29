@@ -1,13 +1,9 @@
 import type { worker } from "../../alchemy.run.ts";
+import { readFeedIndex } from "./identity.ts";
 
 type DataKV = (typeof worker.Env)["DATA"];
 
 export const MAX_EMAILS_PER_FEED = 200;
-
-interface MemberRecord {
-  emailId: string;
-  timestamp: string;
-}
 
 function memberPrefix(feedId: string): string {
   return `feed:${feedId}:member:`;
@@ -55,87 +51,45 @@ function emailIdFromKey(key: string, prefix: string): string {
   return key.slice(prefix.length);
 }
 
-export async function readFeedEmailIds(
-  kv: DataKV,
-  feedId: string
-): Promise<string[]> {
-  const membersPrefix = memberPrefix(feedId);
-  const tombstonePrefix = evictedPrefix(feedId);
-  const [memberKeys, evictedKeys, legacyRaw] = await Promise.all([
-    listKeys(kv, membersPrefix),
-    listKeys(kv, tombstonePrefix),
-    kv.get(`feed:${feedId}:emails`),
-  ]);
-  const evicted = new Set(
-    evictedKeys.map((key) => emailIdFromKey(key, tombstonePrefix))
-  );
-  const memberRecords = await Promise.all(
-    memberKeys.map(async (key) => {
-      const emailId = emailIdFromKey(key, membersPrefix);
-      const raw = await kv.get(key);
-      let timestamp = "";
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as { timestamp?: string };
-          timestamp = parsed.timestamp ?? "";
-        } catch {
-          timestamp = "";
-        }
-      }
-      const record: MemberRecord = { emailId, timestamp };
-      return record;
-    })
-  );
-  memberRecords.sort((left, right) => {
-    if (left.timestamp === right.timestamp) {
-      return left.emailId < right.emailId ? -1 : 1;
-    }
-    return left.timestamp < right.timestamp ? 1 : -1;
-  });
-
-  const seen = new Set<string>();
-  const ordered: string[] = [];
-  for (const member of memberRecords) {
-    if (evicted.has(member.emailId) || seen.has(member.emailId)) {
-      continue;
-    }
-    seen.add(member.emailId);
-    ordered.push(member.emailId);
+export function readLegacyEmailIds(raw: string | null): string[] {
+  if (!raw) {
+    return [];
   }
-
-  if (!legacyRaw) {
-    return ordered;
-  }
-
-  const legacy = JSON.parse(legacyRaw) as string[];
-  for (const emailId of legacy) {
-    if (evicted.has(emailId) || seen.has(emailId)) {
-      continue;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.every((item) => typeof item === "string")
+    ) {
+      return parsed;
     }
-    seen.add(emailId);
-    ordered.push(emailId);
+  } catch {
+    return [];
   }
-
-  return ordered;
+  return [];
 }
 
-export async function evictExcessEmails(
+export async function readFeedEmailIds(
+  kv: DataKV,
+  namespace: DurableObjectNamespace,
+  feedId: string
+): Promise<string[]> {
+  const index = await readFeedIndex(namespace, feedId);
+  if (index.migrated) {
+    return index.ids;
+  }
+  return readLegacyEmailIds(await kv.get(`feed:${feedId}:emails`));
+}
+
+export async function invalidateFeedCache(
   kv: DataKV,
   feedId: string
 ): Promise<void> {
-  const emailIds = await readFeedEmailIds(kv, feedId);
-  const staleIds = emailIds.slice(MAX_EMAILS_PER_FEED);
-  if (staleIds.length === 0) {
-    return;
-  }
-
-  await Promise.all(
-    staleIds.map(async (emailId) => {
-      await kv.put(feedEvictedKey(feedId, emailId), "1");
-      await kv.delete(feedMemberKey(feedId, emailId));
-      await kv.delete(`email:${emailId}`);
-    })
-  );
+  const cacheKeys = [
+    ...(await listKeys(kv, `feed:${feedId}:rss`)),
+    ...(await listKeys(kv, `feed:${feedId}:atom`)),
+  ];
+  await Promise.all(cacheKeys.map((key) => kv.delete(key)));
 }
 
 export async function rollbackInboundEmail(
@@ -166,11 +120,8 @@ export async function sweepFeedResiduals(
   for (const key of memberKeys) {
     emailIds.add(emailIdFromKey(key, membersPrefix));
   }
-  if (legacyRaw) {
-    const legacy = JSON.parse(legacyRaw) as string[];
-    for (const emailId of legacy) {
-      emailIds.add(emailId);
-    }
+  for (const emailId of readLegacyEmailIds(legacyRaw)) {
+    emailIds.add(emailId);
   }
   if (cleanupRaw) {
     const cleanup = JSON.parse(cleanupRaw) as { emailIds?: string[] };

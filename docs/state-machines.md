@@ -44,7 +44,7 @@ Cleared, no code change:
 
 Questions, left as questions:
 
-- Issue #41 still owns the 200-email retention decision. Eviction still drops the oldest ids. A tombstone stops a redelivery from putting that id back.
+- Issue #41 still owns the 200-email retention decision. Eviction still drops the oldest ids. The feed index keeps the last 500 evicted ids and a redelivery of one of those returns duplicate. An id evicted more than 500 evictions ago can be published again.
 - An email id that already belongs to another feed returns 409 (`src/routes/webhook.ts`). Whether provider ids are unique per delivery is unanswered. The second feed does not attach the first feed's blob.
 - A crash after `reserveFeedSlot` and before the feed KV writes holds one quota slot until something calls `releaseFeedSlot`.
 - A crash after the signup claim and before the KV writes is repaired by the next signup: it writes the stored user and returns 409, and login uses that stored password.
@@ -59,17 +59,19 @@ Phases of one delivery: absent, member written, blob written, duplicate (both al
 | any | delivery | feed record missing or deleting marker set | rejected | 404, no write | `src/routes/webhook.ts` `publishInboundEmail` |
 | any | delivery | `feed:{id}:evicted:{emailId}` exists | duplicate | 200, no write | same function |
 | any | delivery | blob exists and `feedId` differs | conflict | 409 | same function |
-| absent | delivery | feed live, id not evicted | member then blob | membership key first, blob only when missing | `commitInboundEmail` |
-| blob only | delivery | membership key missing | indexed | membership key written, blob kept | `commitInboundEmail` |
-| both present | delivery | member and blob existed at the start of commit | duplicate | 200 | `commitInboundEmail` |
-| after writes | re-read | feed gone or deleting marker set | rolled back | member and blob deleted, 404 | `commitInboundEmail`, `rollbackInboundEmail` |
-| indexed | length over 200 | ids past the cap | evicted | tombstone, then member and blob deleted | `evictExcessEmails` |
+| absent | delivery | feed live | blob then index | blob written first, then `publish-email` inserts the id | `commitInboundEmail` |
+| blob only | delivery | id not in the index | indexed | blob kept, id inserted | `commitInboundEmail` |
+| indexed or tombstoned | delivery | id already stored or among the last 500 evictions | duplicate | 200, a tombstoned blob is deleted again | `commitInboundEmail` |
+| after writes | re-read | feed gone or deleting marker set | rolled back | index entry and blob deleted, 404 | `commitInboundEmail`, `removeFeedEmail` |
+| indexed | length over 200 | ids past the cap | evicted | oldest id tombstoned and its blob deleted | `publish-email` |
 
-Invariant: a 200 response means the id is a member, or it is tombstoned. A blob that already exists for this feed is indexed on the next delivery.
+Invariant: a 200 response means the id is in the feed index, or it is one of the retained tombstones. A blob that already exists for this feed is indexed on the next delivery. A public read never serves an etag for a body that skipped a missing blob.
 
 The previous list update read `feed:{id}:emails`, appended, and wrote the array back. Two callers that read the same array each wrote their own id, and the second write removed the first. A provider retry that found `email:{id}` returned `{ duplicate: true, success: true }` and did not append the id. Both sequences are reachable because KV puts are not a transaction and the webhook is retried by the provider.
 
-Current writes use one key per id, `feed:{id}:member:{emailId}`, value `{"timestamp": receivedAt}`. `readFeedEmailIds` unions those keys with the legacy array, drops tombstones, and orders by timestamp descending. The legacy array is still read so older feeds keep their items. New deliveries do not rewrite it.
+The index now lives in `IdentityDO` under `feed-index:{feedId}`. `publish-email` inserts inside `storage.transaction`. The first publish copies the legacy `feed:{id}:emails` string array, in that order, and later publishes ignore that array so a stale copy cannot reorder the feed. New emails sort by timestamp among themselves and stay ahead of that legacy block. A retry of an id already in the block leaves it where it is. Tombstones are the last 500 evicted ids in that same record, not one KV key each.
+
+`readFeedEmailIds` reads that record. Before the first publish it reads the legacy array with one KV get. It does not list `feed:{id}:member:` or `feed:{id}:evicted:` keys. `handleGetFeed` builds the etag from that id list. The body is cached only when every listed blob is present. A response that skipped a missing blob uses a different etag, so a later complete body is not answered with 304. The blob is written before the index insert, so a reader who sees the id can read the blob. After a publish, cache keys under `feed:{id}:rss` and `feed:{id}:atom` are deleted.
 
 Checker: `BothWritesStayPresent` (`aPhase == 2 && bPhase == 2 && index != 3`). Before: broken, 18 states, 18 transitions. Counterexample `A_READ -> B_READ -> A_COMMIT -> B_COMMIT`. After: holds, 16 states, 17 transitions. Compare, forced because the scope description differed: fixed, nothing still broken, nothing newly broken.
 
@@ -134,7 +136,7 @@ Phases of a user's feed set: under the cap, at the cap, slot reserved, feed reco
 | reserved | KV write throws |  | released | slot removed, feed keys and the feed-item key deleted | `handleCreateFeed` catch |
 | listed | owner delete |  | slot released | feed-item key deleted, `remove-member` | `handleDeleteFeed` |
 
-`add-member` unions the caller's known ids with the stored members inside the transaction, then adds the new id only when the size is below the limit. A later caller cannot shrink the set with a stale known list, because the union is written back even when the add is refused.
+`add-member` imports the caller's known ids once, skipping ids already released, and then adds the new id only when the size is below the limit. Later calls do not union `known` again, and `remove-member` records the id as released, so a stale list cannot put a deleted feed back into the set.
 
 The cap in the checker is 2 with one feed already present. That is the same shape as 24 of 25, and it is not a proof of the integer 25. `MAX_FEEDS_PER_USER` is 25 in `src/lib/user-feeds.ts`.
 
@@ -227,7 +229,7 @@ Publication overlap (`BothWritesStayPresent`). Context `index` is 0 none, 1 A, 2
 }
 ```
 
-Retry (`SuccessAckMeansIndexed`). A later delivery writes the membership key when the blob already exists. `ack` 1 is a fresh 200, 2 is a duplicate 200.
+Retry (`SuccessAckMeansIndexed`). A later delivery inserts the id when the blob already exists and the index does not. `ack` 1 is a fresh 200, 2 is a duplicate 200.
 
 ```json
 {

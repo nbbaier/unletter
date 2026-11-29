@@ -79,6 +79,102 @@ export async function releaseFeedSlot(
   });
 }
 
+interface FeedIndexResult {
+  ids: string[];
+  migrated: boolean;
+}
+
+interface PublishEmailResult {
+  duplicate: boolean;
+  evicted: string[];
+  ids: string[];
+  tombstoned: boolean;
+}
+
+function isFeedIndexResult(value: unknown): value is FeedIndexResult {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const index = value as { ids?: unknown; migrated?: unknown };
+  return (
+    typeof index.migrated === "boolean" &&
+    Array.isArray(index.ids) &&
+    index.ids.every((id) => typeof id === "string")
+  );
+}
+
+function isPublishEmailResult(value: unknown): value is PublishEmailResult {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const result = value as {
+    duplicate?: unknown;
+    evicted?: unknown;
+    ids?: unknown;
+    tombstoned?: unknown;
+  };
+  return (
+    typeof result.duplicate === "boolean" &&
+    typeof result.tombstoned === "boolean" &&
+    Array.isArray(result.evicted) &&
+    result.evicted.every((id) => typeof id === "string") &&
+    Array.isArray(result.ids) &&
+    result.ids.every((id) => typeof id === "string")
+  );
+}
+
+export async function readFeedIndex(
+  namespace: DurableObjectNamespace,
+  feedId: string
+): Promise<FeedIndexResult> {
+  const payload = await postIdentity(namespace, `feed-index:${feedId}`, {
+    op: "read-index",
+  });
+  if (!isFeedIndexResult(payload)) {
+    throw new Error("Feed index response was invalid");
+  }
+  return payload;
+}
+
+export async function publishFeedEmail(
+  namespace: DurableObjectNamespace,
+  feedId: string,
+  emailId: string,
+  timestamp: string,
+  legacyIds: string[]
+): Promise<PublishEmailResult> {
+  const payload = await postIdentity(namespace, `feed-index:${feedId}`, {
+    emailId,
+    legacyIds,
+    op: "publish-email",
+    timestamp,
+  });
+  if (!isPublishEmailResult(payload)) {
+    throw new Error("Feed publish response was invalid");
+  }
+  return payload;
+}
+
+export async function removeFeedEmail(
+  namespace: DurableObjectNamespace,
+  feedId: string,
+  emailId: string
+): Promise<void> {
+  await postIdentity(namespace, `feed-index:${feedId}`, {
+    emailId,
+    op: "remove-email",
+  });
+}
+
+export async function clearFeedIndex(
+  namespace: DurableObjectNamespace,
+  feedId: string
+): Promise<void> {
+  await postIdentity(namespace, `feed-index:${feedId}`, {
+    op: "clear-index",
+  });
+}
+
 export async function putIfAbsent(
   namespace: DurableObjectNamespace,
   name: string,

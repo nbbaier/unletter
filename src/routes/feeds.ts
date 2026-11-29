@@ -9,7 +9,11 @@ import {
   readFeedEmailIds,
   sweepFeedResiduals,
 } from "../lib/feed-index.ts";
-import { releaseFeedSlot, reserveFeedSlot } from "../lib/identity.ts";
+import {
+  clearFeedIndex,
+  releaseFeedSlot,
+  reserveFeedSlot,
+} from "../lib/identity.ts";
 import { jsonResponse } from "../lib/response.ts";
 import { CreateFeedSchema, getFirstError } from "../lib/schemas.ts";
 import {
@@ -143,6 +147,7 @@ export async function handleDeleteFeed(
       if (removedDangling) {
         await releaseFeedSlot(env.IDENTITY, auth.userId, feedId);
       }
+      await clearFeedIndex(env.IDENTITY, feedId);
       const swept = await sweepFeedResiduals(env.DATA, feedId);
       if (removedDangling || swept) {
         return jsonResponse({ message: "Feed deleted" });
@@ -156,7 +161,7 @@ export async function handleDeleteFeed(
     }
 
     await env.DATA.put(feedDeletingKey(feedId), "1");
-    const emailIds = await readFeedEmailIds(env.DATA, feedId);
+    const emailIds = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
     if (emailIds.length > 0) {
       await env.DATA.put(
         feedCleanupKey(feedId),
@@ -169,6 +174,7 @@ export async function handleDeleteFeed(
 
     await removeUserFeed(env.DATA, auth.userId, feedId);
     await releaseFeedSlot(env.IDENTITY, auth.userId, feedId);
+    await clearFeedIndex(env.IDENTITY, feedId);
     await env.DATA.delete(`feed:${feedId}`);
 
     executionCtx.waitUntil(
@@ -200,7 +206,7 @@ export async function handleGetFeed(
     const [feedData, deleting, emailIdsAll] = await Promise.all([
       env.DATA.get(`feed:${feedId}`),
       env.DATA.get(feedDeletingKey(feedId)),
-      readFeedEmailIds(env.DATA, feedId),
+      readFeedEmailIds(env.DATA, env.IDENTITY, feedId),
     ]);
 
     if (!feedData || deleting) {
@@ -279,16 +285,19 @@ export async function handleGetFeed(
     }
 
     const output = format === "atom" ? rssFeed.atom1() : rssFeed.rss2();
+    const complete = emails.length === emailIds.length;
+    const responseTag = complete ? etag : `${etag};partial`;
 
-    // Cache the output (1 week TTL as safety net)
-    await env.DATA.put(cacheKey, output, { expirationTtl: 604_800 });
+    if (complete) {
+      await env.DATA.put(cacheKey, output, { expirationTtl: 604_800 });
+    }
 
     return new Response(output, {
       headers: {
         "access-control-allow-origin": "*",
         "cache-control": "public, max-age=300",
         "content-type": contentType,
-        etag,
+        etag: responseTag,
       },
     });
   } catch (error) {
