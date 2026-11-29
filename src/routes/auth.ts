@@ -8,6 +8,7 @@ import {
   verifyPassword,
   verifyToken,
 } from "../lib/auth.ts";
+import { putIfAbsent } from "../lib/identity.ts";
 import {
   DurableRateLimiter,
   getClientIP,
@@ -41,37 +42,40 @@ export async function handleSignup(
     const body = await request.json();
     const { email, password } = SignupSchema.parse(body);
 
-    // Check if user already exists
     const existingUserId = await env.DATA.get(`user:email:${email}`);
     if (existingUserId) {
       return jsonResponse({ error: "Email already registered" }, 409);
     }
 
-    // Create user
     const userId = nanoid();
     const passwordHash = await hashPassword(password);
-
     const user: User = {
       createdAt: new Date().toISOString(),
       email,
       id: userId,
       passwordHash,
     };
+    const claim = await putIfAbsent(
+      env.IDENTITY,
+      `signup:${email}`,
+      JSON.stringify(user)
+    );
+    const storedUser = JSON.parse(claim.record) as User;
+    await env.DATA.put(`user:${storedUser.id}`, claim.record);
+    await env.DATA.put(`user:email:${email}`, storedUser.id);
+    if (!claim.created) {
+      return jsonResponse({ error: "Email already registered" }, 409);
+    }
+    await env.DATA.put(`user:${storedUser.id}:feeds`, JSON.stringify([]));
 
-    // Store user and email index
-    await env.DATA.put(`user:${userId}`, JSON.stringify(user));
-    await env.DATA.put(`user:email:${email}`, userId);
-    await env.DATA.put(`user:${userId}:feeds`, JSON.stringify([]));
-
-    // Create JWT
-    const token = await createToken(userId, env.JWT_SECRET);
+    const token = await createToken(storedUser.id, env.JWT_SECRET);
 
     return jsonResponse(
       {
         token,
         user: {
-          email,
-          id: userId,
+          email: storedUser.email,
+          id: storedUser.id,
         },
       },
       201

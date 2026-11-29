@@ -1,6 +1,13 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { worker } from "../../alchemy.run.ts";
+import {
+  evictExcessEmails,
+  feedDeletingKey,
+  feedEvictedKey,
+  feedMemberKey,
+  rollbackInboundEmail,
+} from "../lib/feed-index.ts";
 import { extractWebViewLink } from "../lib/patterns.ts";
 import { jsonResponse } from "../lib/response.ts";
 import { sanitizeEmailContent } from "../lib/sanitize.ts";
@@ -8,7 +15,7 @@ import { timingSafeEqual } from "../lib/security.ts";
 import type { InboundWebhookPayload, StoredEmail } from "../types.ts";
 
 type WorkerEnv = typeof worker.Env;
-export const MAX_EMAILS_PER_FEED = 200;
+
 const MAX_EMAIL_CONTENT_CHARS = 500_000;
 
 const InboundPayloadSchema = z.object({
@@ -65,6 +72,110 @@ function assertPayloadWithinLimit(payload: InboundWebhookPayload): void {
   }
 }
 
+async function publishInboundEmail(
+  env: WorkerEnv,
+  payload: InboundWebhookPayload,
+  feedId: string
+): Promise<Response> {
+  const [feedData, deleting] = await Promise.all([
+    env.DATA.get(`feed:${feedId}`),
+    env.DATA.get(feedDeletingKey(feedId)),
+  ]);
+  if (!feedData || deleting) {
+    return jsonResponse({ error: "Feed not found" }, 404);
+  }
+
+  const emailId = payload.email.id;
+  const evicted = await env.DATA.get(feedEvictedKey(feedId, emailId));
+  if (evicted) {
+    return jsonResponse({ duplicate: true, emailId, success: true });
+  }
+
+  const existingEmail = await env.DATA.get(`email:${emailId}`);
+  if (existingEmail) {
+    const stored = JSON.parse(existingEmail) as StoredEmail;
+    if (stored.feedId !== feedId) {
+      return jsonResponse(
+        { error: "Email id already belongs to another feed" },
+        409
+      );
+    }
+  }
+
+  const response = await commitInboundEmail(env, payload, feedId, emailId, {
+    email: existingEmail,
+    member: await env.DATA.get(feedMemberKey(feedId, emailId)),
+  });
+  return response;
+}
+
+async function commitInboundEmail(
+  env: WorkerEnv,
+  payload: InboundWebhookPayload,
+  feedId: string,
+  emailId: string,
+  existing: { email: string | null; member: string | null }
+): Promise<Response> {
+  const storedEmail = buildStoredEmail(payload, feedId, emailId);
+  await env.DATA.put(
+    feedMemberKey(feedId, emailId),
+    JSON.stringify({ timestamp: payload.email.receivedAt })
+  );
+  if (!existing.email) {
+    await env.DATA.put(`email:${emailId}`, JSON.stringify(storedEmail));
+  }
+
+  const [feedAfterWrite, deletingAfterWrite] = await Promise.all([
+    env.DATA.get(`feed:${feedId}`),
+    env.DATA.get(feedDeletingKey(feedId)),
+  ]);
+  if (!feedAfterWrite || deletingAfterWrite) {
+    await rollbackInboundEmail(env.DATA, feedId, emailId);
+    return jsonResponse({ error: "Feed not found" }, 404);
+  }
+
+  await evictExcessEmails(env.DATA, feedId);
+  await env.DATA.delete(`feed:${feedId}:rss`);
+  await env.DATA.delete(`feed:${feedId}:atom`);
+
+  if (existing.email && existing.member) {
+    return jsonResponse({ duplicate: true, emailId, success: true });
+  }
+  return jsonResponse({ emailId, success: true });
+}
+
+function buildStoredEmail(
+  payload: InboundWebhookPayload,
+  feedId: string,
+  emailId: string
+): StoredEmail {
+  const [fromAddress] = payload.email.from.addresses;
+  const fromName = fromAddress?.name || "";
+  const fromEmail = fromAddress?.address || payload.email.from.text;
+  const webViewLink = payload.email.parsedData.htmlBody
+    ? extractWebViewLink(payload.email.parsedData.htmlBody)
+    : undefined;
+  const { sanitizedHtml, hasScript, hasInlineStyle } = sanitizeEmailContent(
+    payload.email.parsedData.htmlBody || ""
+  );
+  if (hasScript || hasInlineStyle) {
+    console.warn(
+      `Email ${payload.email.id} from ${fromEmail} contained potentially unsafe content ` +
+        `(scripts: ${hasScript}, inline styles: ${hasInlineStyle}). Content sanitized.`
+    );
+  }
+  return {
+    feedId,
+    from: { email: fromEmail, name: fromName },
+    html: sanitizedHtml,
+    id: emailId,
+    subject: payload.email.subject,
+    text: payload.email.parsedData.textBody || "",
+    timestamp: payload.email.receivedAt,
+    webViewLink,
+  };
+}
+
 function parseRecipient(
   recipient: string
 ): { domain: string; feedId: string } | null {
@@ -77,38 +188,6 @@ function parseRecipient(
   }
 
   return { domain: recipientDomain, feedId };
-}
-
-async function updateFeedEmailIndex(
-  env: WorkerEnv,
-  feedId: string,
-  emailId: string
-): Promise<void> {
-  const emailListData = await env.DATA.get(`feed:${feedId}:emails`);
-  const emailIds: string[] = emailListData ? JSON.parse(emailListData) : [];
-
-  const dedupedIds = [emailId, ...emailIds.filter((id) => id !== emailId)];
-  const retainedIds = dedupedIds.slice(0, MAX_EMAILS_PER_FEED);
-  const staleIds = dedupedIds.slice(MAX_EMAILS_PER_FEED);
-
-  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(retainedIds));
-
-  if (staleIds.length === 0) {
-    return;
-  }
-
-  const cleanupResults = await Promise.allSettled(
-    staleIds.map((staleId) => env.DATA.delete(`email:${staleId}`))
-  );
-  const cleanupFailures = cleanupResults.filter(
-    (result) => result.status === "rejected"
-  );
-
-  if (cleanupFailures.length > 0) {
-    console.error(
-      `Failed to clean up ${cleanupFailures.length}/${staleIds.length} stale emails for feed ${feedId}`
-    );
-  }
 }
 
 export async function handleInboundWebhook(
@@ -132,59 +211,7 @@ export async function handleInboundWebhook(
       return jsonResponse({ error: "Invalid recipient domain" }, 400);
     }
 
-    const { feedId } = parsedRecipient;
-    const feedData = await env.DATA.get(`feed:${feedId}`);
-    if (!feedData) {
-      return jsonResponse({ error: "Feed not found" }, 404);
-    }
-
-    const emailId = payload.email.id;
-    const existingEmail = await env.DATA.get(`email:${emailId}`);
-    if (existingEmail) {
-      return jsonResponse({ duplicate: true, emailId, success: true });
-    }
-
-    const [fromAddress] = payload.email.from.addresses;
-    const fromName = fromAddress?.name || "";
-    const fromEmail = fromAddress?.address || payload.email.from.text;
-
-    const webViewLink = payload.email.parsedData.htmlBody
-      ? extractWebViewLink(payload.email.parsedData.htmlBody)
-      : undefined;
-
-    const { sanitizedHtml, hasScript, hasInlineStyle } = sanitizeEmailContent(
-      payload.email.parsedData.htmlBody || ""
-    );
-
-    if (hasScript || hasInlineStyle) {
-      console.warn(
-        `Email ${payload.email.id} from ${fromEmail} contained potentially unsafe content ` +
-          `(scripts: ${hasScript}, inline styles: ${hasInlineStyle}). Content sanitized.`
-      );
-    }
-
-    const storedEmail: StoredEmail = {
-      feedId,
-      from: {
-        email: fromEmail,
-        name: fromName,
-      },
-      html: sanitizedHtml,
-      id: emailId,
-      subject: payload.email.subject,
-      text: payload.email.parsedData.textBody || "",
-      timestamp: payload.email.receivedAt,
-      webViewLink,
-    };
-
-    await env.DATA.put(`email:${emailId}`, JSON.stringify(storedEmail));
-    await updateFeedEmailIndex(env, feedId, emailId);
-
-    // Invalidate feed cache
-    await env.DATA.delete(`feed:${feedId}:rss`);
-    await env.DATA.delete(`feed:${feedId}:atom`);
-
-    return jsonResponse({ emailId, success: true });
+    return publishInboundEmail(env, payload, parsedRecipient.feedId);
   } catch (error) {
     if (error instanceof z.ZodError) {
       return jsonResponse({ error: "Invalid webhook payload" }, 400);

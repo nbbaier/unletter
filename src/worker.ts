@@ -7,6 +7,7 @@ import { adminWaitlistRoutes, waitlistRoutes } from "./routes/waitlist.ts";
 import { webhookRoutes } from "./routes/webhook.ts";
 
 // biome-ignore lint/performance/noBarrelFile: Needed for cloudflare workers
+export { IdentityDO } from "./durable-objects/identity.ts";
 export { RateLimiterDO } from "./durable-objects/rate-limiter.ts";
 
 let envValidated = false;
