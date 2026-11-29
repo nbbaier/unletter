@@ -78,7 +78,7 @@ describe("Webhook Routes", () => {
     const secondData = await secondResponse.json();
     expect(secondData.duplicate).toBe(true);
 
-    const emailList = await readFeedEmailIds(env.DATA, feedId);
+    const emailList = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
     expect(emailList).toEqual(["email-duplicate"]);
   });
 
@@ -102,7 +102,7 @@ describe("Webhook Routes", () => {
       expect(response.status).toBe(200);
     }
 
-    const emailList = await readFeedEmailIds(env.DATA, feedId);
+    const emailList = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
 
     expect(emailList.length).toBe(MAX_EMAILS_PER_FEED);
     expect(emailList[0]).toBe(`email-${totalEmails - 1}`);
