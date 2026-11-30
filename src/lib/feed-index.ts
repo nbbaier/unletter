@@ -29,6 +29,69 @@ export function feedCleanupKey(feedId: string): string {
   return `feed:${feedId}:cleanup`;
 }
 
+function parseRecord(raw: string | null): Record<string, unknown> | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readOwner(raw: string | null): string | null {
+  const userId = parseRecord(raw)?.userId;
+  return typeof userId === "string" ? userId : null;
+}
+
+export async function markFeedDeleting(
+  kv: DataKV,
+  feedId: string,
+  userId: string
+): Promise<void> {
+  await kv.put(feedDeletingKey(feedId), JSON.stringify({ userId }));
+}
+
+// The feed record is gone once a delete reaches its sweep, so retries prove
+// ownership through the owner saved on the deleting marker or cleanup record.
+export async function readDeletionOwner(
+  kv: DataKV,
+  feedId: string
+): Promise<string | null> {
+  const [marker, cleanup] = await Promise.all([
+    kv.get(feedDeletingKey(feedId)),
+    kv.get(feedCleanupKey(feedId)),
+  ]);
+  return readOwner(marker) ?? readOwner(cleanup);
+}
+
+// A retried delete may see a smaller id list than the first attempt (the
+// Durable Object index is cleared mid-delete), so ids are merged, never replaced.
+export async function recordCleanupIds(
+  kv: DataKV,
+  feedId: string,
+  userId: string,
+  emailIds: string[]
+): Promise<void> {
+  const existing = readCleanupEmailIds(await kv.get(feedCleanupKey(feedId)));
+  const merged = [...new Set([...existing, ...emailIds])];
+  if (merged.length === 0) {
+    return;
+  }
+  await kv.put(
+    feedCleanupKey(feedId),
+    JSON.stringify({
+      emailIds: merged,
+      requestedAt: new Date().toISOString(),
+      userId,
+    })
+  );
+}
+
 async function listKeys(kv: DataKV, prefix: string): Promise<string[]> {
   const names: string[] = [];
   let cursor: string | undefined;

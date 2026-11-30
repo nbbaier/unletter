@@ -4,10 +4,11 @@ import { nanoid } from "nanoid";
 import { z } from "zod";
 import type { worker } from "../../alchemy.run.ts";
 import {
-  feedCleanupKey,
   feedDeletingKey,
-  readCleanupEmailIds,
+  markFeedDeleting,
+  readDeletionOwner,
   readFeedEmailIds,
+  recordCleanupIds,
   sweepFeedResiduals,
 } from "../lib/feed-index.ts";
 import {
@@ -31,6 +32,23 @@ type WorkerEnv = typeof worker.Env;
 
 function trimTrailingSlash(url: string): string {
   return url.endsWith("/") ? url.slice(0, -1) : url;
+}
+
+// Hashing every displayed id makes any change to the visible items (a delayed
+// email sorted into the middle, an eviction) produce a new tag.
+async function buildFeedEtag(
+  feedId: string,
+  format: "rss" | "atom",
+  emailIds: string[]
+): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(emailIds.join("\n"))
+  );
+  const hash = Array.from(new Uint8Array(digest).slice(0, 12), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+  return `W/"${feedId}:${format}:${emailIds.length}:${hash}"`;
 }
 
 export const apiFeedRoutes = new Hono<{ Bindings: WorkerEnv }>();
@@ -125,31 +143,16 @@ export async function handleListFeeds(
   }
 }
 
-function hashFeedIds(ids: string[]): string {
-  let hash = 5381;
-  for (const id of ids) {
-    for (let index = 0; index < id.length; index += 1) {
-      hash = Math.imul(hash, 33) + id.charCodeAt(index);
-    }
-  }
-  return hash.toString(16);
-}
-
 async function resumeMissingFeedDeletion(
   env: WorkerEnv,
   userId: string,
   feedId: string
 ): Promise<Response> {
-  const [removedDangling, deleting, cleanupRaw] = await Promise.all([
-    removeUserFeed(env.DATA, userId, feedId),
-    env.DATA.get(feedDeletingKey(feedId)),
-    env.DATA.get(feedCleanupKey(feedId)),
-  ]);
-  if (!(removedDangling || deleting || cleanupRaw)) {
-    return jsonResponse({ error: "Feed not found" }, 404);
-  }
+  const removedDangling = await removeUserFeed(env.DATA, userId, feedId);
   if (removedDangling) {
     await releaseFeedSlot(env.IDENTITY, userId, feedId);
+  } else if ((await readDeletionOwner(env.DATA, feedId)) !== userId) {
+    return jsonResponse({ error: "Feed not found" }, 404);
   }
   await clearFeedIndex(env.IDENTITY, feedId);
   const swept = await sweepFeedResiduals(env.DATA, feedId);
@@ -174,7 +177,7 @@ export async function handleDeleteFeed(
     // Get feed and verify ownership
     const feedData = await env.DATA.get(`feed:${feedId}`);
     if (!feedData) {
-      return resumeMissingFeedDeletion(env, auth.userId, feedId);
+      return await resumeMissingFeedDeletion(env, auth.userId, feedId);
     }
 
     const feed: Feed = JSON.parse(feedData);
@@ -182,21 +185,9 @@ export async function handleDeleteFeed(
       return jsonResponse({ error: "Not authorized" }, 403);
     }
 
-    await env.DATA.put(feedDeletingKey(feedId), "1");
+    await markFeedDeleting(env.DATA, feedId, auth.userId);
     const emailIds = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
-    const priorIds = readCleanupEmailIds(
-      await env.DATA.get(feedCleanupKey(feedId))
-    );
-    const cleanupIds = [...new Set([...priorIds, ...emailIds])];
-    if (cleanupIds.length > 0) {
-      await env.DATA.put(
-        feedCleanupKey(feedId),
-        JSON.stringify({
-          emailIds: cleanupIds,
-          requestedAt: new Date().toISOString(),
-        })
-      );
-    }
+    await recordCleanupIds(env.DATA, feedId, auth.userId, emailIds);
 
     await removeUserFeed(env.DATA, auth.userId, feedId);
     await releaseFeedSlot(env.IDENTITY, auth.userId, feedId);
@@ -241,7 +232,7 @@ export async function handleGetFeed(
 
     const emailIds = emailIdsAll.slice(0, 50);
 
-    const etag = `W/"${feedId}:${format}:${hashFeedIds(emailIds)}"`;
+    const etag = await buildFeedEtag(feedId, format, emailIds);
     const ifNoneMatch = request.headers.get("if-none-match");
 
     if (ifNoneMatch === etag) {

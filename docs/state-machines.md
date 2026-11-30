@@ -20,7 +20,7 @@ Read as product behavior: `src/routes/auth.ts`, `src/routes/feeds.ts`, `src/rout
 | Feed directory and quota | `src/routes/feeds.ts`, `src/lib/user-feeds.ts`, `src/durable-objects/identity.ts` | `user:{id}:feed-item:{feedId}`, legacy `user:{id}:feeds`, `feeds:{userId}` members | High | The JSON feed list lost an entry under overlap, and two creates at 24 of 25 both passed the cap. |
 | Waitlist claim | `src/routes/waitlist.ts` | `waitlist:{email}` record, `WAITLIST` key | Medium | Same check-then-put as signup. Both callers could receive 201. |
 | Rate-limit window | `src/durable-objects/rate-limiter.ts` | `count:{window}:{windowStart}` | Medium | The alarm compared a window index with `now/60` and deleted the live hourly counter. Tracked by issue #36. |
-| Feed HTTP cache | `src/routes/feeds.ts` | `feed:{id}:{format}:{etag}` | Low | Cleared. The etag includes the latest id and the length, so a new email misses the previous cache entry. The webhook still deletes `feed:{id}:rss` and `feed:{id}:atom`, which are not the cache keys. |
+| Feed HTTP cache | `src/routes/feeds.ts` | `feed:{id}:{format}:{etag}` | Low | The etag hashes every displayed id, so any change to the visible items misses the previous cache entry. The webhook deletes every key under `feed:{id}:rss` and `feed:{id}:atom` after a publish. |
 | Waitlist form | `src/assets/index.html` | button disabled, status text | Low | Success leaves the button disabled. A 409 or a network error re-enables it. |
 | Env latch | `src/worker.ts` | `envValidated` | Low | One-way latch for the life of the isolate. The env does not change underneath it. |
 | KV rate limiter | `src/lib/rate-limit.ts` `RateLimiter` | KV counters | None | Dead code. Issue #37. No request reaches it. |
@@ -37,7 +37,7 @@ Findings, fixed in this change:
 
 Cleared, no code change:
 
-- Feed cache staleness. The etag is part of the key (`src/routes/feeds.ts` around the `cacheKey` assignment).
+- Feed cache key staleness. The etag is part of the key (`src/routes/feeds.ts` around the `cacheKey` assignment). The etag itself now hashes the displayed ids (see Inbound publication).
 - Waitlist form. `src/assets/index.html` disables the button at submit, and sets it back to enabled on 409 and on error.
 - `envValidated` in `src/worker.ts`. It flips from false to true once and is never read as a second mode.
 - The unused KV `RateLimiter` class. Issue #37.
@@ -71,9 +71,7 @@ The previous list update read `feed:{id}:emails`, appended, and wrote the array 
 
 The index now lives in `IdentityDO` under `feed-index:{feedId}`. `publish-email` inserts inside `storage.transaction`. The first publish copies the legacy `feed:{id}:emails` string array, in that order, and later publishes ignore that array so a stale copy cannot reorder the feed. New emails sort by timestamp among themselves and stay ahead of that legacy block. A retry of an id already in the block leaves it where it is. Tombstones are the last 500 evicted ids in that same record, not one KV key each.
 
-`readFeedEmailIds` reads that record. Before the first publish it reads the legacy array with one KV get. It does not list `feed:{id}:member:` or `feed:{id}:evicted:` keys. `handleGetFeed` builds the etag from a hash of the ids it will display, so an email that sorts behind the newest still changes the tag. The body is cached only when every listed blob is present. A response that skipped a missing blob uses a different etag, so a later complete body is not answered with 304. The blob is written before the index insert, so a reader who sees the id can read the blob. After a publish, cache keys under `feed:{id}:rss` and `feed:{id}:atom` are deleted.
-
-Delete writes the cleanup id list by union with any list already saved. A retry after the index has been cleared cannot replace that list with only the legacy ids. A delete for a missing feed record sweeps only when the caller still has the feed listed, or a deleting marker or cleanup record shows the owner already started deletion.
+`readFeedEmailIds` reads that record. Before the first publish it reads the legacy array with one KV get. It does not list `feed:{id}:member:` or `feed:{id}:evicted:` keys. `handleGetFeed` builds the etag from a SHA-256 hash of the displayed ids and their count. An etag built from only the first id and the count stayed the same when a delayed email sorted into the middle of a full page, so readers sending the old tag got 304 and missed it. The body is cached only when every listed blob is present. A response that skipped a missing blob uses a different etag, so a later complete body is not answered with 304. The blob is written before the index insert, so a reader who sees the id can read the blob. After a publish, cache keys under `feed:{id}:rss` and `feed:{id}:atom` are deleted.
 
 Checker: `BothWritesStayPresent` (`aPhase == 2 && bPhase == 2 && index != 3`). Before: broken, 18 states, 18 transitions. Counterexample `A_READ -> B_READ -> A_COMMIT -> B_COMMIT`. After: holds, 16 states, 17 transitions. Compare, forced because the scope description differed: fixed, nothing still broken, nothing newly broken.
 
@@ -87,22 +85,22 @@ Phases: live, deleting (marker set, feed record still present), record removed a
 
 | State | Event | Guard | Next | Effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| live | owner delete | `feed.userId` matches | deleting | marker, cleanup snapshot, user index removed, slot released, feed record deleted, sweep scheduled | `handleDeleteFeed` |
+| live | owner delete | `feed.userId` matches | deleting | marker with the owner id, cleanup ids merged into any earlier snapshot, user index removed, slot released, index cleared, feed record deleted, sweep scheduled | `handleDeleteFeed` |
 | live | other user delete | `userId` differs | live | 403 | `handleDeleteFeed` |
-| record missing | owner delete | caller still lists the feed, or a deleting marker or cleanup record exists | swept | index removed, slot released when an index entry was removed, residuals deleted, 200 | `resumeMissingFeedDeletion` |
-| record missing | other account | none of those records exist | missing | 404, index left in place | `resumeMissingFeedDeletion` |
+| record missing | owner delete | caller's user index had the feed, or the deleting marker or cleanup record names the caller | swept | index removed, slot released when an index entry was removed, residuals deleted, 200 when anything was removed | `resumeMissingFeedDeletion` |
+| record missing | any delete | caller is not the recorded owner | missing | 404, nothing touched | `resumeMissingFeedDeletion` |
 | email blob, no feed record | web view | feed record missing or marker set | hidden | 404 | `handleWebView` |
 | live | web view | email `feedId` matches and marker unset | visible | HTML | `handleWebView` |
 | deleting | RSS or Atom | marker set | hidden | 404 | `handleGetFeed` |
 | member written during delete | re-read sees marker | marker or missing feed | rolled back | member and blob deleted, 404 | `commitInboundEmail` |
 
-Invariant: a web view is served only when the feed record exists and the deleting marker is absent. A delete retry removes leftover email blobs.
+Invariant: a web view is served only when the feed record exists and the deleting marker is absent. A delete retry removes leftover email blobs. Only the owner can clear a feed's index or sweep its residuals. A retry never shrinks the cleanup id list: the first attempt clears the Durable Object index, so a retry that reads the index again sees only the legacy ids. Cleanup records written before the owner was stored carry no owner and are not swept by a retry.
 
 Previously the sweep ran in `waitUntil` after the feed record was deleted. A retry that found no feed record returned 404 and did not resume the sweep. `handleWebView` rendered any email blob whose `feedId` matched, including after the feed record was gone.
 
 Checker: `DeletedFeedIsNotReadable` (`view == 1 && blob == 0`). Before: broken, 7 states, 9 transitions. Counterexample `VIEW` from a state whose feed record is already gone and whose email blob remains. After: holds, 3 states, 4 transitions. Compare: fixed.
 
-Application replay: the lifecycle test sets the deleting marker, posts a webhook, and expects 404 with the member and blob removed. It deletes a feed that has only a cleanup key and an email blob, expects 200, and expects the web view to be 404. A web view with no feed record is 404.
+Application replay: the lifecycle test sets the deleting marker, posts a webhook, and expects 404 with the member and blob removed. It deletes a feed that has only an owned cleanup key and an email blob, expects 200, and expects the web view to be 404. A web view with no feed record is 404. Another user's delete of a feed whose record read misses returns 404 and leaves the index and blob in place. A delete that fails at the feed record and is retried still removes an email published after the legacy migration.
 
 ## Account claim
 
@@ -176,7 +174,7 @@ Waitlist form (`src/assets/index.html`): idle, submitting (button disabled), suc
 
 Env latch (`src/worker.ts`): `envValidated` false, then true. The second request skips `validateEnv`. The isolate's env is fixed.
 
-Feed cache: readers compute an etag from the latest email id and the list length and store the body at `feed:{id}:{format}:{etag}`. A new email changes the etag. The deletes of `feed:{id}:rss` and `feed:{id}:atom` in the webhook do not match those keys. They are leftover and harmless.
+Feed cache: readers compute an etag from a hash of the displayed ids and their count and store the body at `feed:{id}:{format}:{etag}`. Any change to the displayed ids changes the etag. After a publish the webhook deletes every key under `feed:{id}:rss` and `feed:{id}:atom`.
 
 JWT login reads the user and checks the password. Tokens expire. There is no revocation record.
 
