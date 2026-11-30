@@ -3,17 +3,52 @@ import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import type { worker } from "../../alchemy.run.ts";
+import {
+  feedDeletingKey,
+  markFeedDeleting,
+  readDeletionOwner,
+  readFeedEmailIds,
+  recordCleanupIds,
+  sweepFeedResiduals,
+} from "../lib/feed-index.ts";
+import {
+  clearFeedIndex,
+  releaseFeedSlot,
+  reserveFeedSlot,
+} from "../lib/identity.ts";
 import { jsonResponse } from "../lib/response.ts";
 import { CreateFeedSchema, getFirstError } from "../lib/schemas.ts";
+import {
+  addUserFeed,
+  listUserFeeds,
+  MAX_FEEDS_PER_USER,
+  removeUserFeed,
+} from "../lib/user-feeds.ts";
 import type { Feed, StoredEmail } from "../types.ts";
 import { authenticateRequest } from "./auth.ts";
 import { handleWebView } from "./viewer.ts";
 
 type WorkerEnv = typeof worker.Env;
-const MAX_FEEDS_PER_USER = 25;
 
 function trimTrailingSlash(url: string): string {
   return url.endsWith("/") ? url.slice(0, -1) : url;
+}
+
+// Hashing every displayed id makes any change to the visible items (a delayed
+// email sorted into the middle, an eviction) produce a new tag.
+async function buildFeedEtag(
+  feedId: string,
+  format: "rss" | "atom",
+  emailIds: string[]
+): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(emailIds.join("\n"))
+  );
+  const hash = Array.from(new Uint8Array(digest).slice(0, 12), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+  return `W/"${feedId}:${format}:${emailIds.length}:${hash}"`;
 }
 
 export const apiFeedRoutes = new Hono<{ Bindings: WorkerEnv }>();
@@ -32,18 +67,6 @@ export async function handleCreateFeed(
     const body = await request.json();
     const { name } = CreateFeedSchema.parse(body);
 
-    const userFeedsData = await env.DATA.get(`user:${auth.userId}:feeds`);
-    const userFeeds: (string | Omit<Feed, "userId">)[] = userFeedsData
-      ? JSON.parse(userFeedsData)
-      : [];
-
-    if (userFeeds.length >= MAX_FEEDS_PER_USER) {
-      return jsonResponse(
-        { error: `Feed limit reached (${MAX_FEEDS_PER_USER} max per account)` },
-        409
-      );
-    }
-
     const feedId = nanoid(10);
     const emailAddress = `${feedId}@${env.INBOUND_EMAIL_DOMAIN}`;
 
@@ -54,28 +77,42 @@ export async function handleCreateFeed(
       name,
       userId: auth.userId,
     };
-
-    // Store feed
-    await env.DATA.put(`feed:${feedId}`, JSON.stringify(feed));
-    await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify([]));
-
-    // Keep this denormalized shape in sync with any future feed update path.
-    userFeeds.push({
+    const listedFeed = {
       createdAt: feed.createdAt,
       emailAddress: feed.emailAddress,
       id: feed.id,
       name: feed.name,
-    });
-    await env.DATA.put(`user:${auth.userId}:feeds`, JSON.stringify(userFeeds));
+    };
+    const existingFeeds = await listUserFeeds(env.DATA, auth.userId);
+    const reservation = await reserveFeedSlot(
+      env.IDENTITY,
+      auth.userId,
+      feed.id,
+      MAX_FEEDS_PER_USER,
+      existingFeeds.map((item) => item.id)
+    );
+    if (!reservation.created) {
+      return jsonResponse(
+        { error: `Feed limit reached (${MAX_FEEDS_PER_USER} max per account)` },
+        409
+      );
+    }
+
+    try {
+      await env.DATA.put(`feed:${feedId}`, JSON.stringify(feed));
+      await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify([]));
+      await addUserFeed(env.DATA, auth.userId, listedFeed);
+    } catch (error) {
+      await releaseFeedSlot(env.IDENTITY, auth.userId, feed.id);
+      await env.DATA.delete(`feed:${feedId}`);
+      await env.DATA.delete(`feed:${feedId}:emails`);
+      await removeUserFeed(env.DATA, auth.userId, feed.id);
+      throw error;
+    }
 
     return jsonResponse(
       {
-        feed: {
-          createdAt: feed.createdAt,
-          emailAddress: feed.emailAddress,
-          id: feed.id,
-          name: feed.name,
-        },
+        feed: listedFeed,
       },
       201
     );
@@ -98,42 +135,7 @@ export async function handleListFeeds(
   }
 
   try {
-    const userFeedsData = await env.DATA.get(`user:${auth.userId}:feeds`);
-    const userFeeds: (string | Omit<Feed, "userId">)[] = userFeedsData
-      ? JSON.parse(userFeedsData)
-      : [];
-
-    const feedsWithNulls = await Promise.all(
-      userFeeds.map(async (item) => {
-        if (typeof item !== "string") {
-          return {
-            createdAt: item.createdAt,
-            emailAddress: item.emailAddress,
-            id: item.id,
-            name: item.name,
-          };
-        }
-
-        // Legacy string entry predating denormalization: fetch to hydrate.
-        const feedData = await env.DATA.get(`feed:${item}`);
-        if (!feedData) {
-          return null;
-        }
-
-        const feed: Feed = JSON.parse(feedData);
-        return {
-          createdAt: feed.createdAt,
-          emailAddress: feed.emailAddress,
-          id: feed.id,
-          name: feed.name,
-        };
-      })
-    );
-
-    const feeds = feedsWithNulls.filter(
-      (f): f is Omit<Feed, "userId"> => f !== null
-    );
-
+    const feeds = await listUserFeeds(env.DATA, auth.userId);
     return jsonResponse({ feeds });
   } catch (error) {
     console.error("List feeds error:", error);
@@ -141,26 +143,23 @@ export async function handleListFeeds(
   }
 }
 
-async function removeFeedFromUserIndex(
+async function resumeMissingFeedDeletion(
   env: WorkerEnv,
   userId: string,
   feedId: string
-): Promise<boolean> {
-  const userFeedsData = await env.DATA.get(`user:${userId}:feeds`);
-  const userFeeds: (string | Omit<Feed, "userId">)[] = userFeedsData
-    ? JSON.parse(userFeedsData)
-    : [];
-  const updatedFeeds = userFeeds.filter((item) => {
-    const id = typeof item === "string" ? item : item.id;
-    return id !== feedId;
-  });
-
-  if (updatedFeeds.length === userFeeds.length) {
-    return false;
+): Promise<Response> {
+  const removedDangling = await removeUserFeed(env.DATA, userId, feedId);
+  if (removedDangling) {
+    await releaseFeedSlot(env.IDENTITY, userId, feedId);
+  } else if ((await readDeletionOwner(env.DATA, feedId)) !== userId) {
+    return jsonResponse({ error: "Feed not found" }, 404);
   }
-
-  await env.DATA.put(`user:${userId}:feeds`, JSON.stringify(updatedFeeds));
-  return true;
+  await clearFeedIndex(env.IDENTITY, feedId);
+  const swept = await sweepFeedResiduals(env.DATA, feedId);
+  if (removedDangling || swept) {
+    return jsonResponse({ message: "Feed deleted" });
+  }
+  return jsonResponse({ error: "Feed not found" }, 404);
 }
 
 export async function handleDeleteFeed(
@@ -178,18 +177,7 @@ export async function handleDeleteFeed(
     // Get feed and verify ownership
     const feedData = await env.DATA.get(`feed:${feedId}`);
     if (!feedData) {
-      // The blob can be gone while an index entry survives if a previous
-      // delete failed partway; prune it so retrying the delete heals the
-      // list instead of 404ing forever.
-      const removedDangling = await removeFeedFromUserIndex(
-        env,
-        auth.userId,
-        feedId
-      );
-      if (removedDangling) {
-        return jsonResponse({ message: "Feed deleted" });
-      }
-      return jsonResponse({ error: "Feed not found" }, 404);
+      return await resumeMissingFeedDeletion(env, auth.userId, feedId);
     }
 
     const feed: Feed = JSON.parse(feedData);
@@ -197,58 +185,20 @@ export async function handleDeleteFeed(
       return jsonResponse({ error: "Not authorized" }, 403);
     }
 
-    // Get all emails for this feed and delete them
-    const emailListData = await env.DATA.get(`feed:${feedId}:emails`);
-    const emailIds: string[] = emailListData ? JSON.parse(emailListData) : [];
-    const cleanupKey = `feed:${feedId}:cleanup`;
+    await markFeedDeleting(env.DATA, feedId, auth.userId);
+    const emailIds = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
+    await recordCleanupIds(env.DATA, feedId, auth.userId, emailIds);
 
-    if (emailIds.length > 0) {
-      await env.DATA.put(
-        cleanupKey,
-        JSON.stringify({
-          emailIds,
-          requestedAt: new Date().toISOString(),
-        })
-      );
-    }
-
-    // Delete emails in background using waitUntil so we don't block the HTTP response
-    executionCtx.waitUntil(
-      (async () => {
-        const results = await Promise.allSettled(
-          emailIds.map((emailId) => env.DATA.delete(`email:${emailId}`))
-        );
-        const failedEmailIds = results.flatMap((result, index) =>
-          result.status === "rejected" ? [emailIds[index]] : []
-        );
-        if (failedEmailIds.length > 0) {
-          await env.DATA.put(
-            cleanupKey,
-            JSON.stringify({
-              emailIds: failedEmailIds,
-              failedAt: new Date().toISOString(),
-            })
-          );
-          console.error(
-            `Failed to delete ${failedEmailIds.length}/${emailIds.length} emails for feed ${feedId}`
-          );
-          return;
-        }
-        await env.DATA.delete(cleanupKey);
-      })()
-    );
-
-    // Remove from the user index before deleting the blob: a failure
-    // partway then leaves an orphaned blob (invisible, delete retryable)
-    // rather than a listed feed that no longer exists.
-    await removeFeedFromUserIndex(env, auth.userId, feedId);
-
-    // Always clean up feed metadata
+    await removeUserFeed(env.DATA, auth.userId, feedId);
+    await releaseFeedSlot(env.IDENTITY, auth.userId, feedId);
+    await clearFeedIndex(env.IDENTITY, feedId);
     await env.DATA.delete(`feed:${feedId}`);
-    await env.DATA.delete(`feed:${feedId}:emails`);
-    // Clean up cache
-    await env.DATA.delete(`feed:${feedId}:rss`);
-    await env.DATA.delete(`feed:${feedId}:atom`);
+
+    executionCtx.waitUntil(
+      sweepFeedResiduals(env.DATA, feedId).catch((error: unknown) => {
+        console.error("Feed cleanup failed:", error);
+      })
+    );
 
     return jsonResponse({ message: "Feed deleted" });
   } catch (error) {
@@ -270,21 +220,19 @@ export async function handleGetFeed(
 
   try {
     // Get feed metadata and email list upfront to compute etag
-    const [feedData, emailListData] = await Promise.all([
+    const [feedData, deleting, emailIdsAll] = await Promise.all([
       env.DATA.get(`feed:${feedId}`),
-      env.DATA.get(`feed:${feedId}:emails`),
+      env.DATA.get(feedDeletingKey(feedId)),
+      readFeedEmailIds(env.DATA, env.IDENTITY, feedId),
     ]);
 
-    if (!feedData) {
+    if (!feedData || deleting) {
       return jsonResponse({ error: "Feed not found" }, 404);
     }
 
-    const emailIds: string[] = emailListData
-      ? JSON.parse(emailListData).slice(0, 50)
-      : [];
+    const emailIds = emailIdsAll.slice(0, 50);
 
-    const latestId = emailIds[0] || "empty";
-    const etag = `W/"${feedId}:${format}:${latestId}:${emailIds.length}"`;
+    const etag = await buildFeedEtag(feedId, format, emailIds);
     const ifNoneMatch = request.headers.get("if-none-match");
 
     if (ifNoneMatch === etag) {
@@ -353,16 +301,19 @@ export async function handleGetFeed(
     }
 
     const output = format === "atom" ? rssFeed.atom1() : rssFeed.rss2();
+    const complete = emails.length === emailIds.length;
+    const responseTag = complete ? etag : `${etag};partial`;
 
-    // Cache the output (1 week TTL as safety net)
-    await env.DATA.put(cacheKey, output, { expirationTtl: 604_800 });
+    if (complete) {
+      await env.DATA.put(cacheKey, output, { expirationTtl: 604_800 });
+    }
 
     return new Response(output, {
       headers: {
         "access-control-allow-origin": "*",
         "cache-control": "public, max-age=300",
         "content-type": contentType,
-        etag,
+        etag: responseTag,
       },
     });
   } catch (error) {

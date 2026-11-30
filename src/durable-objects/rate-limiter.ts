@@ -29,7 +29,7 @@ export class RateLimiterDO implements DurableObject {
 
     const now = Math.floor(Date.now() / 1000);
     const windowStart = Math.floor(now / config.window);
-    const storageKey = `count:${windowStart}`;
+    const storageKey = `count:${config.window}:${windowStart}`;
 
     let result: RateLimitResult | undefined;
 
@@ -76,20 +76,26 @@ export class RateLimiterDO implements DurableObject {
   }
 
   async alarm() {
-    // Only delete expired window keys, not the entire storage
     const now = Math.floor(Date.now() / 1000);
     const entries = await this.state.storage.list<number>();
     const keysToDelete: string[] = [];
 
     for (const [key] of entries) {
-      if (!key.startsWith("count:")) {
+      const parts = key.split(":");
+      if (parts[0] !== "count" || parts.length !== 3) {
+        if (parts[0] === "count") {
+          keysToDelete.push(key);
+        }
         continue;
       }
-      const windowStart = Number.parseInt(key.split(":")[1], 10);
-      // Delete windows that ended more than one window ago (conservative)
-      // We don't know the exact window size, but if the alarm fires,
-      // the window that scheduled it is at least 2x past
-      if (windowStart < now / 60) {
+      const window = Number.parseInt(parts[1] ?? "", 10);
+      const windowStart = Number.parseInt(parts[2] ?? "", 10);
+      if (Number.isNaN(window) || Number.isNaN(windowStart)) {
+        keysToDelete.push(key);
+        continue;
+      }
+      const windowEnd = (windowStart + 1) * window;
+      if (now >= windowEnd + window) {
         keysToDelete.push(key);
       }
     }
