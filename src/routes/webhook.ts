@@ -214,7 +214,7 @@ export async function handleInboundWebhook(
       return jsonResponse({ error: "Invalid recipient domain" }, 400);
     }
 
-    return publishInboundEmail(env, payload, parsedRecipient.feedId);
+    return await publishInboundEmail(env, payload, parsedRecipient.feedId);
   } catch (error) {
     if (error instanceof z.ZodError) {
       return jsonResponse({ error: "Invalid webhook payload" }, 400);

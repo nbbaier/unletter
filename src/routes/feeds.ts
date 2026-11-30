@@ -6,6 +6,7 @@ import type { worker } from "../../alchemy.run.ts";
 import {
   feedCleanupKey,
   feedDeletingKey,
+  readCleanupEmailIds,
   readFeedEmailIds,
   sweepFeedResiduals,
 } from "../lib/feed-index.ts";
@@ -124,6 +125,40 @@ export async function handleListFeeds(
   }
 }
 
+function hashFeedIds(ids: string[]): string {
+  let hash = 5381;
+  for (const id of ids) {
+    for (let index = 0; index < id.length; index += 1) {
+      hash = Math.imul(hash, 33) + id.charCodeAt(index);
+    }
+  }
+  return hash.toString(16);
+}
+
+async function resumeMissingFeedDeletion(
+  env: WorkerEnv,
+  userId: string,
+  feedId: string
+): Promise<Response> {
+  const [removedDangling, deleting, cleanupRaw] = await Promise.all([
+    removeUserFeed(env.DATA, userId, feedId),
+    env.DATA.get(feedDeletingKey(feedId)),
+    env.DATA.get(feedCleanupKey(feedId)),
+  ]);
+  if (!(removedDangling || deleting || cleanupRaw)) {
+    return jsonResponse({ error: "Feed not found" }, 404);
+  }
+  if (removedDangling) {
+    await releaseFeedSlot(env.IDENTITY, userId, feedId);
+  }
+  await clearFeedIndex(env.IDENTITY, feedId);
+  const swept = await sweepFeedResiduals(env.DATA, feedId);
+  if (removedDangling || swept) {
+    return jsonResponse({ message: "Feed deleted" });
+  }
+  return jsonResponse({ error: "Feed not found" }, 404);
+}
+
 export async function handleDeleteFeed(
   request: Request,
   env: WorkerEnv,
@@ -139,20 +174,7 @@ export async function handleDeleteFeed(
     // Get feed and verify ownership
     const feedData = await env.DATA.get(`feed:${feedId}`);
     if (!feedData) {
-      const removedDangling = await removeUserFeed(
-        env.DATA,
-        auth.userId,
-        feedId
-      );
-      if (removedDangling) {
-        await releaseFeedSlot(env.IDENTITY, auth.userId, feedId);
-      }
-      await clearFeedIndex(env.IDENTITY, feedId);
-      const swept = await sweepFeedResiduals(env.DATA, feedId);
-      if (removedDangling || swept) {
-        return jsonResponse({ message: "Feed deleted" });
-      }
-      return jsonResponse({ error: "Feed not found" }, 404);
+      return resumeMissingFeedDeletion(env, auth.userId, feedId);
     }
 
     const feed: Feed = JSON.parse(feedData);
@@ -162,11 +184,15 @@ export async function handleDeleteFeed(
 
     await env.DATA.put(feedDeletingKey(feedId), "1");
     const emailIds = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
-    if (emailIds.length > 0) {
+    const priorIds = readCleanupEmailIds(
+      await env.DATA.get(feedCleanupKey(feedId))
+    );
+    const cleanupIds = [...new Set([...priorIds, ...emailIds])];
+    if (cleanupIds.length > 0) {
       await env.DATA.put(
         feedCleanupKey(feedId),
         JSON.stringify({
-          emailIds,
+          emailIds: cleanupIds,
           requestedAt: new Date().toISOString(),
         })
       );
@@ -215,8 +241,7 @@ export async function handleGetFeed(
 
     const emailIds = emailIdsAll.slice(0, 50);
 
-    const latestId = emailIds[0] || "empty";
-    const etag = `W/"${feedId}:${format}:${latestId}:${emailIds.length}"`;
+    const etag = `W/"${feedId}:${format}:${hashFeedIds(emailIds)}"`;
     const ifNoneMatch = request.headers.get("if-none-match");
 
     if (ifNoneMatch === etag) {

@@ -331,6 +331,189 @@ describe("feed deletion lifecycle", () => {
     expect(view.status).toBe(404);
   });
 
+  it("keeps post-migration emails when a delete retry replaces the index", async () => {
+    const env = createMockEnv();
+    const token = await signupAndToken(env);
+    const created = await handleCreateFeed(
+      new Request("http://localhost/api/feeds", {
+        body: JSON.stringify({ name: "Retry cleanup" }),
+        headers: createAuthHeaders(token),
+        method: "POST",
+      }),
+      env
+    );
+    const { feed } = (await created.json()) as { feed: { id: string } };
+    const feedId = feed.id;
+    await env.DATA.put(
+      `feed:${feedId}:emails`,
+      JSON.stringify(["legacy-email"])
+    );
+    await env.DATA.put(
+      "email:legacy-email",
+      JSON.stringify({
+        feedId,
+        from: { email: "sender@example.com", name: "Sender" },
+        html: "<p>legacy</p>",
+        id: "legacy-email",
+        subject: "Legacy",
+        text: "legacy",
+        timestamp: "2026-01-01T00:00:00.000Z",
+      })
+    );
+    const published = await handleInboundWebhook(
+      createWebhookRequest(
+        env,
+        "email-new",
+        feedId,
+        "2026-06-01T00:00:00.000Z"
+      ),
+      env
+    );
+    expect(published.status).toBe(200);
+
+    const originalDelete = env.DATA.delete.bind(env.DATA);
+    env.DATA.delete = ((key: string) => {
+      if (key === `feed:${feedId}`) {
+        return Promise.reject(new Error("KV delete failed"));
+      }
+      return originalDelete(key);
+    }) as typeof env.DATA.delete;
+    const failed = await handleDeleteFeed(
+      new Request(`http://localhost/api/feeds/${feedId}`, {
+        headers: createAuthHeaders(token),
+        method: "DELETE",
+      }),
+      env,
+      { waitUntil: () => undefined },
+      feedId
+    );
+    expect(failed.status).toBe(500);
+    env.DATA.delete = originalDelete;
+
+    const pending: Promise<unknown>[] = [];
+    const retried = await handleDeleteFeed(
+      new Request(`http://localhost/api/feeds/${feedId}`, {
+        headers: createAuthHeaders(token),
+        method: "DELETE",
+      }),
+      env,
+      { waitUntil: (promise) => pending.push(promise) },
+      feedId
+    );
+    await Promise.all(pending);
+
+    expect(retried.status).toBe(200);
+    await expect(env.DATA.get("email:legacy-email")).resolves.toBeNull();
+    await expect(env.DATA.get("email:email-new")).resolves.toBeNull();
+  });
+
+  it("does not clear a feed index when a non-owner misses the feed record", async () => {
+    const env = createMockEnv();
+    const ownerToken = await signupAndToken(env);
+    const created = await handleCreateFeed(
+      new Request("http://localhost/api/feeds", {
+        body: JSON.stringify({ name: "Owned" }),
+        headers: createAuthHeaders(ownerToken),
+        method: "POST",
+      }),
+      env
+    );
+    const { feed } = (await created.json()) as { feed: { id: string } };
+    const feedId = feed.id;
+    const published = await handleInboundWebhook(
+      createWebhookRequest(env, "email-owned", feedId),
+      env
+    );
+    expect(published.status).toBe(200);
+
+    const stranger = await handleSignup(
+      new Request("http://localhost/api/auth/signup", {
+        body: JSON.stringify({
+          email: "stranger@example.com",
+          password: "password123",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      }),
+      env
+    );
+    const { token } = (await stranger.json()) as { token: string };
+    const originalGet = env.DATA.get.bind(env.DATA);
+    env.DATA.get = ((key: string) => {
+      if (key === `feed:${feedId}`) {
+        return Promise.resolve(null);
+      }
+      return originalGet(key);
+    }) as typeof env.DATA.get;
+
+    const response = await handleDeleteFeed(
+      new Request(`http://localhost/api/feeds/${feedId}`, {
+        headers: createAuthHeaders(token),
+        method: "DELETE",
+      }),
+      env,
+      { waitUntil: () => undefined },
+      feedId
+    );
+
+    expect(response.status).toBe(404);
+    env.DATA.get = originalGet;
+    const ids = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
+    expect(ids).toContain("email-owned");
+    await expect(env.DATA.get("email:email-owned")).resolves.toBeTruthy();
+  });
+
+  it("changes the feed etag when a delayed email sorts behind the newest", async () => {
+    const env = createMockEnv();
+    const feedId = "feed-etag-order";
+    await seedFeed(env, feedId);
+    for (let index = 0; index < 50; index += 1) {
+      // biome-ignore lint/performance/noAwaitInLoops: each delivery updates the ordered index
+      const response = await handleInboundWebhook(
+        createWebhookRequest(
+          env,
+          `email-${index}`,
+          feedId,
+          new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString()
+        ),
+        env
+      );
+      expect(response.status).toBe(200);
+    }
+
+    const before = await handleGetFeed(
+      new Request(`http://localhost/feeds/${feedId}/rss`),
+      env,
+      feedId,
+      "rss"
+    );
+    const etag = before.headers.get("etag");
+    expect(etag).toBeTruthy();
+
+    const delayed = await handleInboundWebhook(
+      createWebhookRequest(
+        env,
+        "email-delayed",
+        feedId,
+        new Date(Date.UTC(2026, 0, 1, 0, 48, 30)).toISOString()
+      ),
+      env
+    );
+    expect(delayed.status).toBe(200);
+
+    const after = await handleGetFeed(
+      new Request(`http://localhost/feeds/${feedId}/rss`, {
+        headers: { "if-none-match": etag ?? "" },
+      }),
+      env,
+      feedId,
+      "rss"
+    );
+    expect(after.status).toBe(200);
+    expect(after.headers.get("etag")).not.toBe(etag);
+    expect(await after.text()).toContain("Subject email-delayed");
+  });
+
   it("hides a stored email when its feed has already been removed", async () => {
     const env = createMockEnv();
     await env.DATA.put(

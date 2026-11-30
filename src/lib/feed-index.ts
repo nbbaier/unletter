@@ -51,6 +51,28 @@ function emailIdFromKey(key: string, prefix: string): string {
   return key.slice(prefix.length);
 }
 
+export function readCleanupEmailIds(raw: string | null): string[] {
+  if (!raw) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) {
+      return [];
+    }
+    const { emailIds } = parsed as { emailIds?: unknown };
+    if (
+      Array.isArray(emailIds) &&
+      emailIds.every((item) => typeof item === "string")
+    ) {
+      return emailIds;
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
 export function readLegacyEmailIds(raw: string | null): string[] {
   if (!raw) {
     return [];
@@ -123,11 +145,8 @@ export async function sweepFeedResiduals(
   for (const emailId of readLegacyEmailIds(legacyRaw)) {
     emailIds.add(emailId);
   }
-  if (cleanupRaw) {
-    const cleanup = JSON.parse(cleanupRaw) as { emailIds?: string[] };
-    for (const emailId of cleanup.emailIds ?? []) {
-      emailIds.add(emailId);
-    }
+  for (const emailId of readCleanupEmailIds(cleanupRaw)) {
+    emailIds.add(emailId);
   }
 
   const cacheKeys = [

@@ -71,7 +71,9 @@ The previous list update read `feed:{id}:emails`, appended, and wrote the array 
 
 The index now lives in `IdentityDO` under `feed-index:{feedId}`. `publish-email` inserts inside `storage.transaction`. The first publish copies the legacy `feed:{id}:emails` string array, in that order, and later publishes ignore that array so a stale copy cannot reorder the feed. New emails sort by timestamp among themselves and stay ahead of that legacy block. A retry of an id already in the block leaves it where it is. Tombstones are the last 500 evicted ids in that same record, not one KV key each.
 
-`readFeedEmailIds` reads that record. Before the first publish it reads the legacy array with one KV get. It does not list `feed:{id}:member:` or `feed:{id}:evicted:` keys. `handleGetFeed` builds the etag from that id list. The body is cached only when every listed blob is present. A response that skipped a missing blob uses a different etag, so a later complete body is not answered with 304. The blob is written before the index insert, so a reader who sees the id can read the blob. After a publish, cache keys under `feed:{id}:rss` and `feed:{id}:atom` are deleted.
+`readFeedEmailIds` reads that record. Before the first publish it reads the legacy array with one KV get. It does not list `feed:{id}:member:` or `feed:{id}:evicted:` keys. `handleGetFeed` builds the etag from a hash of the ids it will display, so an email that sorts behind the newest still changes the tag. The body is cached only when every listed blob is present. A response that skipped a missing blob uses a different etag, so a later complete body is not answered with 304. The blob is written before the index insert, so a reader who sees the id can read the blob. After a publish, cache keys under `feed:{id}:rss` and `feed:{id}:atom` are deleted.
+
+Delete writes the cleanup id list by union with any list already saved. A retry after the index has been cleared cannot replace that list with only the legacy ids. A delete for a missing feed record sweeps only when the caller still has the feed listed, or a deleting marker or cleanup record shows the owner already started deletion.
 
 Checker: `BothWritesStayPresent` (`aPhase == 2 && bPhase == 2 && index != 3`). Before: broken, 18 states, 18 transitions. Counterexample `A_READ -> B_READ -> A_COMMIT -> B_COMMIT`. After: holds, 16 states, 17 transitions. Compare, forced because the scope description differed: fixed, nothing still broken, nothing newly broken.
 
@@ -87,8 +89,8 @@ Phases: live, deleting (marker set, feed record still present), record removed a
 | --- | --- | --- | --- | --- | --- |
 | live | owner delete | `feed.userId` matches | deleting | marker, cleanup snapshot, user index removed, slot released, feed record deleted, sweep scheduled | `handleDeleteFeed` |
 | live | other user delete | `userId` differs | live | 403 | `handleDeleteFeed` |
-| record missing | owner delete | user index entry or any residual key exists | swept | index removed, slot released when an index entry was removed, residuals deleted, 200 | `handleDeleteFeed` |
-| record missing | owner delete | nothing to remove | missing | 404 | `handleDeleteFeed` |
+| record missing | owner delete | caller still lists the feed, or a deleting marker or cleanup record exists | swept | index removed, slot released when an index entry was removed, residuals deleted, 200 | `resumeMissingFeedDeletion` |
+| record missing | other account | none of those records exist | missing | 404, index left in place | `resumeMissingFeedDeletion` |
 | email blob, no feed record | web view | feed record missing or marker set | hidden | 404 | `handleWebView` |
 | live | web view | email `feedId` matches and marker unset | visible | HTML | `handleWebView` |
 | deleting | RSS or Atom | marker set | hidden | 404 | `handleGetFeed` |

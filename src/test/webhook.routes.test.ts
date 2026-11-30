@@ -114,6 +114,24 @@ describe("Webhook Routes", () => {
     expect(retainedBoundaryEmail).toBeTruthy();
   });
 
+  it("returns a CORS error when publishing fails", async () => {
+    const env = createMockEnv();
+    const feedId = "feed-error";
+    await seedFeed(env, feedId);
+    env.DATA.get = () => Promise.reject(new Error("kv down"));
+
+    const response = await handleInboundWebhook(
+      createWebhookRequest(
+        createWebhookPayload("email-error", feedId),
+        env.WEBHOOK_SECRET
+      ),
+      env
+    );
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
   it("should reject invalid webhook token", async () => {
     const env = createMockEnv();
     const feedId = "feed-auth";
