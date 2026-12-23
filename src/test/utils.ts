@@ -59,10 +59,21 @@ export function createMemoryDurableObjectState(): DurableObjectState {
       return run;
     },
   };
-  return { storage } as unknown as DurableObjectState;
+  let blocked = Promise.resolve();
+  return {
+    blockConcurrencyWhile: <T>(fn: () => Promise<T>) => {
+      const run = blocked.then(fn);
+      blocked = run.then(
+        () => undefined,
+        () => undefined
+      );
+      return run;
+    },
+    storage,
+  } as unknown as DurableObjectState;
 }
 
-function createIdentityNamespace(): DurableObjectNamespace {
+function createIdentityNamespace(env: () => MockEnv): DurableObjectNamespace {
   const objects = new Map<string, IdentityDO>();
   return {
     get: (id: { toString: () => string }) => {
@@ -73,7 +84,7 @@ function createIdentityNamespace(): DurableObjectNamespace {
           if (!object) {
             object = new IdentityDO(
               createMemoryDurableObjectState(),
-              {} as Env
+              env() as Env
             );
             objects.set(name, object);
           }
@@ -139,7 +150,7 @@ export function createMockEnv(): MockEnv {
     idFromName: (name: string) => ({ toString: () => name }),
   } as unknown as DurableObjectNamespace;
 
-  return {
+  const env: MockEnv = {
     ADMIN_API_KEY: "test-admin-api-key",
     APP_BASE_URL: "https://unletter.test",
     ASSETS: {
@@ -149,7 +160,7 @@ export function createMockEnv(): MockEnv {
         }),
     },
     DATA: createKVNamespace(dataStore),
-    IDENTITY: createIdentityNamespace(),
+    IDENTITY: createIdentityNamespace(() => env),
     INBOUND_EMAIL_DOMAIN: "unletter.app",
     JWT_SECRET: "test-secret-key-for-jwt-signing-in-tests-only",
     RATE_LIMITER: rateLimiterNamespace,
@@ -157,6 +168,7 @@ export function createMockEnv(): MockEnv {
     WAITLIST: createKVNamespace(waitlistStore),
     WEBHOOK_SECRET: "test-webhook-secret",
   };
+  return env;
 }
 
 export function createAuthHeaders(token: string): Record<string, string> {

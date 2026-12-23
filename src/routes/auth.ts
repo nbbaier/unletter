@@ -8,7 +8,7 @@ import {
   verifyPassword,
   verifyToken,
 } from "../lib/auth.ts";
-import { putIfAbsent } from "../lib/identity.ts";
+import { materializeClaim, putIfAbsent } from "../lib/identity.ts";
 import {
   DurableRateLimiter,
   getClientIP,
@@ -61,12 +61,10 @@ export async function handleSignup(
       JSON.stringify(user)
     );
     const storedUser = JSON.parse(claim.record) as User;
-    await env.DATA.put(`user:${storedUser.id}`, claim.record);
-    await env.DATA.put(`user:email:${email}`, storedUser.id);
+    await materializeClaim(env.IDENTITY, `signup:${email}`, "signup");
     if (!claim.created) {
       return jsonResponse({ error: "Email already registered" }, 409);
     }
-    await env.DATA.put(`user:${storedUser.id}:feeds`, JSON.stringify([]));
 
     const token = await createToken(storedUser.id, env.JWT_SECRET);
 

@@ -15,6 +15,7 @@ interface SlotResult {
   count: number;
   created: boolean;
   full: boolean;
+  migrationRequired: boolean;
 }
 
 function isSlotResult(value: unknown): value is SlotResult {
@@ -22,11 +23,13 @@ function isSlotResult(value: unknown): value is SlotResult {
     return false;
   }
   const slot = value as {
+    migrationRequired?: unknown;
     count?: unknown;
     created?: unknown;
     full?: unknown;
   };
   return (
+    typeof slot.migrationRequired === "boolean" &&
     typeof slot.count === "number" &&
     typeof slot.created === "boolean" &&
     typeof slot.full === "boolean"
@@ -82,9 +85,13 @@ export async function releaseFeedSlot(
 interface FeedIndexResult {
   ids: string[];
   migrated: boolean;
+  owner: string | null;
+  pendingCleanup: string[];
+  status: "active" | "deleted";
 }
 
 interface PublishEmailResult {
+  deleted: boolean;
   duplicate: boolean;
   evicted: string[];
   ids: string[];
@@ -95,8 +102,18 @@ function isFeedIndexResult(value: unknown): value is FeedIndexResult {
   if (typeof value !== "object" || value === null) {
     return false;
   }
-  const index = value as { ids?: unknown; migrated?: unknown };
+  const index = value as {
+    status?: unknown;
+    owner?: unknown;
+    pendingCleanup?: unknown;
+    ids?: unknown;
+    migrated?: unknown;
+  };
   return (
+    (index.status === "active" || index.status === "deleted") &&
+    (index.owner === null || typeof index.owner === "string") &&
+    Array.isArray(index.pendingCleanup) &&
+    index.pendingCleanup.every((id) => typeof id === "string") &&
     typeof index.migrated === "boolean" &&
     Array.isArray(index.ids) &&
     index.ids.every((id) => typeof id === "string")
@@ -108,12 +125,14 @@ function isPublishEmailResult(value: unknown): value is PublishEmailResult {
     return false;
   }
   const result = value as {
+    deleted?: unknown;
     duplicate?: unknown;
     evicted?: unknown;
     ids?: unknown;
     tombstoned?: unknown;
   };
   return (
+    typeof result.deleted === "boolean" &&
     typeof result.duplicate === "boolean" &&
     typeof result.tombstoned === "boolean" &&
     Array.isArray(result.evicted) &&
@@ -141,9 +160,11 @@ export async function publishFeedEmail(
   feedId: string,
   emailId: string,
   timestamp: string,
-  legacyIds: string[]
+  legacyIds: string[],
+  blob: string
 ): Promise<PublishEmailResult> {
   const payload = await postIdentity(namespace, `feed-index:${feedId}`, {
+    blob,
     emailId,
     legacyIds,
     op: "publish-email",
@@ -186,6 +207,67 @@ export async function putIfAbsent(
   });
   if (!isClaimResult(payload)) {
     throw new Error("Identity record response was invalid");
+  }
+  return payload;
+}
+
+export async function materializeClaim(
+  namespace: DurableObjectNamespace,
+  name: string,
+  kind: "signup" | "waitlist"
+): Promise<void> {
+  await postIdentity(namespace, name, { kind, op: "materialize-claim" });
+}
+
+export async function initializeFeedQuota(
+  namespace: DurableObjectNamespace,
+  userId: string,
+  ids: string[]
+): Promise<void> {
+  await postIdentity(namespace, `feeds:${userId}`, {
+    ids,
+    op: "initialize-quota",
+  });
+}
+
+export async function beginFeedDeletion(
+  namespace: DurableObjectNamespace,
+  feedId: string,
+  userId: string,
+  legacyIds: string[]
+): Promise<void> {
+  await postIdentity(namespace, `feed-index:${feedId}`, {
+    legacyIds,
+    op: "delete-index",
+    userId,
+  });
+}
+
+export async function acknowledgeCleanup(
+  namespace: DurableObjectNamespace,
+  feedId: string,
+  ids: string[]
+): Promise<void> {
+  if (ids.length === 0) {
+    return;
+  }
+  await postIdentity(namespace, `feed-index:${feedId}`, {
+    ids,
+    op: "ack-cleanup",
+  });
+}
+
+export async function reconcileFeedIndex(
+  namespace: DurableObjectNamespace,
+  feedId: string,
+  legacyIds: string[]
+): Promise<FeedIndexResult> {
+  const payload = await postIdentity(namespace, `feed-index:${feedId}`, {
+    legacyIds,
+    op: "reconcile-index",
+  });
+  if (!isFeedIndexResult(payload)) {
+    throw new Error("Feed reconciliation response was invalid");
   }
   return payload;
 }

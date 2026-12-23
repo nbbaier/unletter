@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MAX_EMAILS_PER_FEED, readFeedEmailIds } from "../lib/feed-index.ts";
+import { readFeedEmailIds } from "../lib/feed-index.ts";
+import { MAX_EMAILS_PER_FEED } from "../lib/limits.ts";
 import { handleInboundWebhook } from "../routes/webhook.ts";
 import { createMockEnv } from "./utils.ts";
 

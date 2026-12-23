@@ -1,9 +1,13 @@
 import type { worker } from "../../alchemy.run.ts";
-import { readFeedIndex } from "./identity.ts";
+import {
+  acknowledgeCleanup,
+  readFeedIndex,
+  reconcileFeedIndex,
+} from "./identity.ts";
 
 type DataKV = (typeof worker.Env)["DATA"];
 
-export const MAX_EMAILS_PER_FEED = 200;
+import { listKeys } from "./kv.ts";
 
 function memberPrefix(feedId: string): string {
   return `feed:${feedId}:member:`;
@@ -92,24 +96,6 @@ export async function recordCleanupIds(
   );
 }
 
-async function listKeys(kv: DataKV, prefix: string): Promise<string[]> {
-  const names: string[] = [];
-  let cursor: string | undefined;
-  let listComplete = false;
-
-  while (!listComplete) {
-    // biome-ignore lint/performance/noAwaitInLoops: KV list pagination requires the previous cursor
-    const page = await kv.list({ cursor, limit: 1000, prefix });
-    listComplete = page.list_complete;
-    cursor = page.list_complete ? undefined : page.cursor;
-    for (const key of page.keys) {
-      names.push(key.name);
-    }
-  }
-
-  return names;
-}
-
 function emailIdFromKey(key: string, prefix: string): string {
   return key.slice(prefix.length);
 }
@@ -159,11 +145,9 @@ export async function readFeedEmailIds(
   namespace: DurableObjectNamespace,
   feedId: string
 ): Promise<string[]> {
-  const index = await readFeedIndex(namespace, feedId);
-  if (index.migrated) {
-    return index.ids;
-  }
-  return readLegacyEmailIds(await kv.get(`feed:${feedId}:emails`));
+  const legacyIds = readLegacyEmailIds(await kv.get(`feed:${feedId}:emails`));
+  const index = await reconcileFeedIndex(namespace, feedId, legacyIds);
+  return index.ids;
 }
 
 export async function invalidateFeedCache(
@@ -188,7 +172,8 @@ export async function rollbackInboundEmail(
 
 export async function sweepFeedResiduals(
   kv: DataKV,
-  feedId: string
+  feedId: string,
+  namespace: DurableObjectNamespace
 ): Promise<boolean> {
   const membersPrefix = memberPrefix(feedId);
   const tombstonePrefix = evictedPrefix(feedId);
@@ -201,7 +186,8 @@ export async function sweepFeedResiduals(
       kv.get(feedDeletingKey(feedId)),
     ]);
 
-  const emailIds = new Set<string>();
+  const index = await readFeedIndex(namespace, feedId);
+  const emailIds = new Set<string>(index.pendingCleanup);
   for (const key of memberKeys) {
     emailIds.add(emailIdFromKey(key, membersPrefix));
   }
@@ -228,6 +214,7 @@ export async function sweepFeedResiduals(
   await Promise.all(
     [...emailIds].map((emailId) => kv.delete(`email:${emailId}`))
   );
+  await acknowledgeCleanup(namespace, feedId, [...emailIds]);
   await Promise.all([
     ...memberKeys.map((key) => kv.delete(key)),
     ...evictedKeys.map((key) => kv.delete(key)),

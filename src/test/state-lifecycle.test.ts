@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { readFeedEmailIds } from "../lib/feed-index.ts";
-import { releaseFeedSlot, reserveFeedSlot } from "../lib/identity.ts";
+import {
+  initializeFeedQuota,
+  releaseFeedSlot,
+  reserveFeedSlot,
+} from "../lib/identity.ts";
 import { handleLogin, handleSignup } from "../routes/auth.ts";
 import {
   handleCreateFeed,
@@ -772,6 +776,7 @@ describe("account and feed registration", () => {
   it("does not restore a released feed slot from a stale known list", async () => {
     const env = createMockEnv();
     const userId = "user-quota";
+    await initializeFeedQuota(env.IDENTITY, userId, ["feed-a"]);
     const imported = await reserveFeedSlot(env.IDENTITY, userId, "feed-b", 2, [
       "feed-a",
     ]);
@@ -853,4 +858,364 @@ describe("account and feed registration", () => {
     expect(statuses).toEqual([201, 409]);
     await expect(env.WAITLIST.get(email)).resolves.toContain(email);
   });
+});
+
+describe("PR 48 production storage regressions", () => {
+  it("rejects publication and public reads after deletion despite stale KV", async () => {
+    const env = createMockEnv();
+    const token = await signupAndToken(env);
+    const userId = await env.DATA.get("user:email:owner@example.com");
+    const feedId = "stale-deleted";
+    await seedFeed(env, feedId);
+    const live = JSON.stringify({
+      createdAt: "2026-01-01",
+      emailAddress: `${feedId}@unletter.app`,
+      id: feedId,
+      name: "Deleted",
+      userId,
+    });
+    await env.DATA.put(`feed:${feedId}`, live);
+    await handleInboundWebhook(
+      createWebhookRequest(env, "previously-visible", feedId),
+      env
+    );
+    const staleBlob = await env.DATA.get("email:previously-visible");
+    const tasks: Promise<unknown>[] = [];
+    const deleted = await handleDeleteFeed(
+      new Request("https://test", {
+        headers: createAuthHeaders(token),
+        method: "DELETE",
+      }),
+      env,
+      { waitUntil: (task) => tasks.push(task) },
+      feedId
+    );
+    expect(deleted.status).toBe(200);
+    await Promise.all(tasks);
+    const get = env.DATA.get.bind(env.DATA);
+    env.DATA.get = ((key: string) => {
+      if (key === `feed:${feedId}`) {
+        return Promise.resolve(live);
+      }
+      if (key === "email:previously-visible") {
+        return Promise.resolve(staleBlob);
+      }
+      if (key === `feed:${feedId}:deleting`) {
+        return Promise.resolve(null);
+      }
+      return get(key);
+    }) as typeof env.DATA.get;
+    const response = await handleInboundWebhook(
+      createWebhookRequest(env, "late-stale", feedId),
+      env
+    );
+    expect(response.status).toBe(404);
+    expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual([]);
+    expect(await get("email:late-stale")).toBeNull();
+    const rss = await handleGetFeed(
+      new Request("https://test"),
+      env,
+      feedId,
+      "rss"
+    );
+    expect(rss.status).toBe(404);
+    expect(
+      (await handleWebView(env, feedId, "previously-visible")).status
+    ).toBe(404);
+  });
+
+  it("does not write signup KV keys twice under overlap", async () => {
+    const env = createMockEnv();
+    const put = env.DATA.put.bind(env.DATA);
+    const keys = new Set<string>();
+    env.DATA.put = ((key: string, value: string) => {
+      if (keys.has(key)) {
+        throw new Error("KV PUT failed: 429 Too Many Requests");
+      }
+      keys.add(key);
+      return put(key, value);
+    }) as typeof env.DATA.put;
+    const signup = () =>
+      handleSignup(
+        new Request("https://test/api/auth/signup", {
+          body: JSON.stringify({
+            email: "overlap@example.com",
+            password: "password123",
+          }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        }),
+        env
+      );
+    const responses = await Promise.all([signup(), signup()]);
+    expect(responses.map((response) => response.status).sort()).toEqual([
+      201, 409,
+    ]);
+  });
+
+  it("retains failed eviction cleanup until a webhook retry completes it", async () => {
+    const env = createMockEnv();
+    const feedId = "retry-eviction";
+    await seedFeed(env, feedId);
+    const ids = Array.from({ length: 200 }, (_, index) => `old-${index}`);
+    await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(ids));
+    await env.DATA.put(
+      "email:old-199",
+      JSON.stringify({ feedId, id: "old-199" })
+    );
+    const remove = env.DATA.delete.bind(env.DATA);
+    let fail = true;
+    env.DATA.delete = ((key: string) => {
+      if (key === "email:old-199" && fail) {
+        fail = false;
+        throw new Error("Transient delete failure");
+      }
+      return remove(key);
+    }) as typeof env.DATA.delete;
+    const first = await handleInboundWebhook(
+      createWebhookRequest(env, "newest", feedId),
+      env
+    );
+    expect(first.status).toBe(500);
+    const retry = await handleInboundWebhook(
+      createWebhookRequest(env, "newest", feedId),
+      env
+    );
+    expect(retry.status).toBe(200);
+    expect(await env.DATA.get("email:old-199")).toBeNull();
+  });
+
+  it("serializes ownership of an email ID across recipient feeds", async () => {
+    const env = createMockEnv();
+    await seedFeed(env, "recipient-a");
+    await seedFeed(env, "recipient-b");
+    const results = await Promise.all(
+      ["recipient-a", "recipient-b"].map((feedId) =>
+        handleInboundWebhook(
+          createWebhookRequest(env, "shared-id", feedId),
+          env
+        )
+      )
+    );
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    const stored = JSON.parse(
+      (await env.DATA.get("email:shared-id")) ?? "null"
+    );
+    const other =
+      stored.feedId === "recipient-a" ? "recipient-b" : "recipient-a";
+    expect(await readFeedEmailIds(env.DATA, env.IDENTITY, other)).toEqual([]);
+  });
+});
+
+describe("claim and publication recovery", () => {
+  it("repairs only incomplete signup writes and keeps the claimed password", async () => {
+    const env = createMockEnv();
+    const put = env.DATA.put.bind(env.DATA);
+    let userWrites = 0;
+    let indexAttempts = 0;
+    const indexTimes: number[] = [];
+    env.DATA.put = ((key: string, value: string) => {
+      if (key.startsWith("user:email:")) {
+        indexAttempts += 1;
+        indexTimes.push(Date.now());
+        if (indexAttempts === 1) {
+          throw new Error("Transient index failure");
+        }
+      } else if (key.startsWith("user:")) {
+        userWrites += 1;
+      }
+      return put(key, value);
+    }) as typeof env.DATA.put;
+    const signup = (password: string) =>
+      handleSignup(
+        new Request("https://test", {
+          body: JSON.stringify({ email: "repair@example.com", password }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        }),
+        env
+      );
+    expect((await signup("passwordAAA")).status).toBe(500);
+    expect((await signup("passwordBBB")).status).toBe(409);
+    expect(userWrites).toBe(1);
+    expect(indexTimes[1] - indexTimes[0]).toBeGreaterThanOrEqual(1000);
+    const login = await handleLogin(
+      new Request("https://test", {
+        body: JSON.stringify({
+          email: "repair@example.com",
+          password: "passwordAAA",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      }),
+      env
+    );
+    expect(login.status).toBe(200);
+  });
+
+  it("materializes an overlapping waitlist claim once despite cached misses", async () => {
+    const env = createMockEnv();
+    const get = env.WAITLIST.get.bind(env.WAITLIST);
+    const put = env.WAITLIST.put.bind(env.WAITLIST);
+    let writes = 0;
+    env.WAITLIST.get = (() => Promise.resolve(null)) as typeof env.WAITLIST.get;
+    env.WAITLIST.put = ((
+      key: string,
+      value: string,
+      options: KVNamespacePutOptions
+    ) => {
+      writes += 1;
+      if (writes > 1) {
+        throw new Error("KV PUT failed: 429 Too Many Requests");
+      }
+      return put(key, value, options);
+    }) as typeof env.WAITLIST.put;
+    const signup = () =>
+      handleWaitlistSignup(
+        new Request("https://test", {
+          body: JSON.stringify({ email: "cached@example.com" }),
+          headers: { "content-type": "application/json" },
+          method: "POST",
+        }),
+        env
+      );
+    const responses = await Promise.all([signup(), signup()]);
+    expect(responses.map((response) => response.status).sort()).toEqual([
+      201, 409,
+    ]);
+    expect(writes).toBe(1);
+    expect(await get("cached@example.com")).toContain("cached@example.com");
+  });
+
+  it("sweeps a blob when a write succeeds but publication is interrupted", async () => {
+    const env = createMockEnv();
+    const token = await signupAndToken(env);
+    const userId = await env.DATA.get("user:email:owner@example.com");
+    const feedId = "interrupted-publication";
+    await seedFeed(env, feedId);
+    await env.DATA.put(
+      `feed:${feedId}`,
+      JSON.stringify({ id: feedId, userId })
+    );
+    const put = env.DATA.put.bind(env.DATA);
+    env.DATA.put = (async (key: string, value: string) => {
+      await put(key, value);
+      if (key === "email:interrupted") {
+        throw new Error("Lost write acknowledgement");
+      }
+    }) as typeof env.DATA.put;
+    expect(
+      (
+        await handleInboundWebhook(
+          createWebhookRequest(env, "interrupted", feedId),
+          env
+        )
+      ).status
+    ).toBe(500);
+    expect(await env.DATA.get("email:interrupted")).not.toBeNull();
+    const tasks: Promise<unknown>[] = [];
+    expect(
+      (
+        await handleDeleteFeed(
+          new Request("https://test", {
+            headers: createAuthHeaders(token),
+            method: "DELETE",
+          }),
+          env,
+          { waitUntil: (task) => tasks.push(task) },
+          feedId
+        )
+      ).status
+    ).toBe(200);
+    await Promise.all(tasks);
+    expect(await env.DATA.get("email:interrupted")).toBeNull();
+  });
+});
+
+it("reconciles a later complete legacy snapshot without resurrecting evicted legacy IDs", async () => {
+  const env = createMockEnv();
+  const feedId = "legacy-reconciliation";
+  await seedFeed(env, feedId);
+  const ids = Array.from({ length: 200 }, (_, index) => `legacy-${index}`);
+  const get = env.DATA.get.bind(env.DATA);
+  let stale = true;
+  env.DATA.get = ((key: string) =>
+    key === `feed:${feedId}:emails` && stale
+      ? Promise.resolve("[]")
+      : get(key)) as typeof env.DATA.get;
+  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(ids));
+  expect(
+    (
+      await handleInboundWebhook(
+        createWebhookRequest(env, "new-legacy", feedId),
+        env
+      )
+    ).status
+  ).toBe(200);
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual([
+    "new-legacy",
+  ]);
+  stale = false;
+  const reconciled = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
+  expect(reconciled).toHaveLength(200);
+  expect(reconciled).toContain("legacy-0");
+  expect(reconciled).not.toContain("legacy-199");
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(
+    reconciled
+  );
+});
+
+it("preserves newer legacy delivery order when a cached full snapshot is replaced", async () => {
+  const env = createMockEnv();
+  const feedId = "legacy-full-snapshot";
+  await seedFeed(env, feedId);
+  const old = Array.from({ length: 200 }, (_, index) => `old-${index}`);
+  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(old));
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(old);
+  const fresh = ["legacy-newest", ...old.slice(0, 199)];
+  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(fresh));
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(fresh);
+  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(old));
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(fresh);
+});
+
+it("recovers a disjoint newer legacy snapshot once its blobs become visible", async () => {
+  const env = createMockEnv();
+  const feedId = "legacy-disjoint";
+  await seedFeed(env, feedId);
+  const old = Array.from({ length: 200 }, (_, index) => `old-${index}`);
+  const fresh = Array.from({ length: 200 }, (_, index) => `new-${index}`);
+  await Promise.all(
+    old.map((id, index) =>
+      env.DATA.put(
+        `email:${id}`,
+        JSON.stringify({
+          feedId,
+          timestamp: new Date(
+            Date.UTC(2026, 0, 1) - index * 1000
+          ).toISOString(),
+        })
+      )
+    )
+  );
+  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(old));
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(old);
+  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(fresh));
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(old);
+  await Promise.all(
+    fresh.map((id, index) =>
+      env.DATA.put(
+        `email:${id}`,
+        JSON.stringify({
+          feedId,
+          timestamp: new Date(
+            Date.UTC(2026, 0, 2) - index * 1000
+          ).toISOString(),
+        })
+      )
+    )
+  );
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(fresh);
+  await env.DATA.put(`feed:${feedId}:emails`, JSON.stringify(old));
+  expect(await readFeedEmailIds(env.DATA, env.IDENTITY, feedId)).toEqual(fresh);
 });

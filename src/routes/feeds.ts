@@ -12,7 +12,9 @@ import {
   sweepFeedResiduals,
 } from "../lib/feed-index.ts";
 import {
+  beginFeedDeletion,
   clearFeedIndex,
+  readFeedIndex,
   releaseFeedSlot,
   reserveFeedSlot,
 } from "../lib/identity.ts";
@@ -91,6 +93,12 @@ export async function handleCreateFeed(
       MAX_FEEDS_PER_USER,
       existingFeeds.map((item) => item.id)
     );
+    if (reservation.migrationRequired) {
+      return jsonResponse(
+        { error: "Account feed quota requires migration" },
+        503
+      );
+    }
     if (!reservation.created) {
       return jsonResponse(
         { error: `Feed limit reached (${MAX_FEEDS_PER_USER} max per account)` },
@@ -148,14 +156,22 @@ async function resumeMissingFeedDeletion(
   userId: string,
   feedId: string
 ): Promise<Response> {
+  const lifecycle = await readFeedIndex(env.IDENTITY, feedId);
+  if (lifecycle.owner && lifecycle.owner !== userId) {
+    return jsonResponse({ error: "Feed not found" }, 404);
+  }
   const removedDangling = await removeUserFeed(env.DATA, userId, feedId);
   if (removedDangling) {
     await releaseFeedSlot(env.IDENTITY, userId, feedId);
-  } else if ((await readDeletionOwner(env.DATA, feedId)) !== userId) {
+  } else if (
+    lifecycle.owner !== userId &&
+    (await readDeletionOwner(env.DATA, feedId)) !== userId
+  ) {
     return jsonResponse({ error: "Feed not found" }, 404);
   }
+  await beginFeedDeletion(env.IDENTITY, feedId, userId, []);
   await clearFeedIndex(env.IDENTITY, feedId);
-  const swept = await sweepFeedResiduals(env.DATA, feedId);
+  const swept = await sweepFeedResiduals(env.DATA, feedId, env.IDENTITY);
   if (removedDangling || swept) {
     return jsonResponse({ message: "Feed deleted" });
   }
@@ -185,8 +201,9 @@ export async function handleDeleteFeed(
       return jsonResponse({ error: "Not authorized" }, 403);
     }
 
-    await markFeedDeleting(env.DATA, feedId, auth.userId);
     const emailIds = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
+    await beginFeedDeletion(env.IDENTITY, feedId, auth.userId, emailIds);
+    await markFeedDeleting(env.DATA, feedId, auth.userId);
     await recordCleanupIds(env.DATA, feedId, auth.userId, emailIds);
 
     await removeUserFeed(env.DATA, auth.userId, feedId);
@@ -195,9 +212,11 @@ export async function handleDeleteFeed(
     await env.DATA.delete(`feed:${feedId}`);
 
     executionCtx.waitUntil(
-      sweepFeedResiduals(env.DATA, feedId).catch((error: unknown) => {
-        console.error("Feed cleanup failed:", error);
-      })
+      sweepFeedResiduals(env.DATA, feedId, env.IDENTITY).catch(
+        (error: unknown) => {
+          console.error("Feed cleanup failed:", error);
+        }
+      )
     );
 
     return jsonResponse({ message: "Feed deleted" });
@@ -230,6 +249,9 @@ export async function handleGetFeed(
       return jsonResponse({ error: "Feed not found" }, 404);
     }
 
+    if ((await readFeedIndex(env.IDENTITY, feedId)).status === "deleted") {
+      return jsonResponse({ error: "Feed not found" }, 404);
+    }
     const emailIds = emailIdsAll.slice(0, 50);
 
     const etag = await buildFeedEtag(feedId, format, emailIds);

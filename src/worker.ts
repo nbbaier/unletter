@@ -3,6 +3,7 @@ import type { worker } from "../alchemy.run.ts";
 import { validateEnv } from "./lib/env.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { apiFeedRoutes, publicFeedRoutes } from "./routes/feeds.ts";
+import { quotaMigrationRoutes } from "./routes/quota-migration.ts";
 import { adminWaitlistRoutes, waitlistRoutes } from "./routes/waitlist.ts";
 import { webhookRoutes } from "./routes/webhook.ts";
 
@@ -110,6 +111,7 @@ apiRoutes.route("/waitlist", waitlistRoutes);
 
 app.route("/api", apiRoutes);
 app.route("/admin", adminWaitlistRoutes);
+app.route("/admin", quotaMigrationRoutes);
 app.route("/feeds", publicFeedRoutes);
 app.get("/health", (c) => createHealthResponse(c.env));
 

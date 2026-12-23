@@ -7,7 +7,13 @@ import {
   readLegacyEmailIds,
   rollbackInboundEmail,
 } from "../lib/feed-index.ts";
-import { publishFeedEmail, removeFeedEmail } from "../lib/identity.ts";
+import {
+  acknowledgeCleanup,
+  publishFeedEmail,
+  putIfAbsent,
+  readFeedIndex,
+  removeFeedEmail,
+} from "../lib/identity.ts";
 import { extractWebViewLink } from "../lib/patterns.ts";
 import { jsonResponse } from "../lib/response.ts";
 import { sanitizeEmailContent } from "../lib/sanitize.ts";
@@ -81,7 +87,8 @@ async function publishInboundEmail(
     env.DATA.get(`feed:${feedId}`),
     env.DATA.get(feedDeletingKey(feedId)),
   ]);
-  if (!feedData || deleting) {
+  const lifecycle = await readFeedIndex(env.IDENTITY, feedId);
+  if (!feedData || deleting || lifecycle.status === "deleted") {
     return jsonResponse({ error: "Feed not found" }, 404);
   }
 
@@ -97,6 +104,17 @@ async function publishInboundEmail(
     }
   }
 
+  const claim = await putIfAbsent(
+    env.IDENTITY,
+    `email-owner:${emailId}`,
+    feedId
+  );
+  if (claim.record !== feedId) {
+    return jsonResponse(
+      { error: "Email id already belongs to another feed" },
+      409
+    );
+  }
   return commitInboundEmail(env, payload, feedId, emailId, existingEmail);
 }
 
@@ -108,9 +126,6 @@ async function commitInboundEmail(
   existingEmail: string | null
 ): Promise<Response> {
   const storedEmail = buildStoredEmail(payload, feedId, emailId);
-  if (!existingEmail) {
-    await env.DATA.put(`email:${emailId}`, JSON.stringify(storedEmail));
-  }
 
   const legacyIds = readLegacyEmailIds(
     await env.DATA.get(`feed:${feedId}:emails`)
@@ -120,9 +135,13 @@ async function commitInboundEmail(
     feedId,
     emailId,
     payload.email.receivedAt,
-    legacyIds
+    legacyIds,
+    existingEmail ?? JSON.stringify(storedEmail)
   );
 
+  if (published.deleted) {
+    return jsonResponse({ error: "Feed not found" }, 404);
+  }
   const [feedAfterWrite, deletingAfterWrite] = await Promise.all([
     env.DATA.get(`feed:${feedId}`),
     env.DATA.get(feedDeletingKey(feedId)),
@@ -136,6 +155,7 @@ async function commitInboundEmail(
   await Promise.all(
     published.evicted.map((evictedId) => env.DATA.delete(`email:${evictedId}`))
   );
+  await acknowledgeCleanup(env.IDENTITY, feedId, published.evicted);
   if (published.tombstoned) {
     await env.DATA.delete(`email:${emailId}`);
   }
