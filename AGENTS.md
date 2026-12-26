@@ -20,6 +20,8 @@ bun run destroy
 
 ## Architecture
 
+Packages are deep modules. Read [src/packages/README.md](./src/packages/README.md) before adding or importing one.
+
 - Infrastructure is defined in `alchemy.run.ts` (KV namespaces `WAITLIST` + `DATA`, `RateLimiterDO` Durable Object).
 - The Hono app entry point is `src/worker.ts`; route modules live in `src/routes/`, shared logic in `src/lib/`.
 - Static assets are served from `src/assets/`.
