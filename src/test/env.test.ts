@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import type { worker } from "../../alchemy.run.ts";
 import { validateEnv } from "../lib/env.ts";
