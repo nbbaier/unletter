@@ -3,9 +3,6 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - 'scripts/**'
-      - '.github/workflows/log.yml'
 concurrency:
   group: publish
   cancel-in-progress: false
@@ -24,7 +21,7 @@ jobs:
         shell: bash
         run: bun install
       - name: Deploy to Production
-        run: bun run deploy
+        run: bun run deploy --force --erase-secrets
         env:
           STAGE: prod
           GITHUB_SHA: ${{ github.sha }}

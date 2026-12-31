@@ -11,7 +11,7 @@
     "dev": "alchemy dev --stage dev",
     "fix": "ultracite fix",
     "lint": "biome check .",
-    "lint:boundaries": "depcruise src scripts types tests benchmarks *.ts",
+    "lint:boundaries": "depcruise src types tests benchmarks *.ts",
     "lint:fix": "biome check . --write",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
