@@ -15,14 +15,18 @@ const app = await alchemy("unletter", {
 
 const staticAssets = await Assets({ path: "./src/assets" });
 
+// Only prod uses the canonical namespaces. Every other stage gets its own,
+// so destroying a preview stage cannot delete production data.
+const kvSuffix = app.stage === "prod" ? "" : `-${app.stage}`;
+
 const waitlistKV = await KVNamespace("waitlist", {
   adopt: true,
-  title: "unletter-waitlist",
+  title: `unletter-waitlist${kvSuffix}`,
 });
 
 const dataKV = await KVNamespace("data", {
   adopt: true,
-  title: "unletter-data",
+  title: `unletter-data${kvSuffix}`,
 });
 
 const rateLimiterDO = DurableObjectNamespace("rate-limiter", {
