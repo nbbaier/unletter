@@ -18,12 +18,7 @@ export default defineConfig({
         statements: 70,
       },
     },
-    environment: "miniflare",
-    environmentOptions: {
-      kvNamespaces: ["DATA", "WAITLIST"],
-      modules: true,
-      scriptPath: "./src/worker.ts",
-    },
+    environment: "node",
     globals: true,
     include: ["src/**/*.test.ts"],
     pool: "threads",
