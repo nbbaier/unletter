@@ -3,10 +3,12 @@ import type { worker } from "../alchemy.run.ts";
 import { validateEnv } from "./lib/env.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { apiFeedRoutes, publicFeedRoutes } from "./routes/feeds.ts";
+import { quotaMigrationRoutes } from "./routes/quota-migration.ts";
 import { adminWaitlistRoutes, waitlistRoutes } from "./routes/waitlist.ts";
 import { webhookRoutes } from "./routes/webhook.ts";
 
 // biome-ignore lint/performance/noBarrelFile: Needed for cloudflare workers
+export { IdentityDO } from "./durable-objects/identity.ts";
 export { RateLimiterDO } from "./durable-objects/rate-limiter.ts";
 
 let envValidated = false;
@@ -109,6 +111,7 @@ apiRoutes.route("/waitlist", waitlistRoutes);
 
 app.route("/api", apiRoutes);
 app.route("/admin", adminWaitlistRoutes);
+app.route("/admin", quotaMigrationRoutes);
 app.route("/feeds", publicFeedRoutes);
 app.get("/health", (c) => createHealthResponse(c.env));
 

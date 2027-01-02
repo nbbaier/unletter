@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { worker } from "../../alchemy.run.ts";
+import { materializeClaim, putIfAbsent } from "../lib/identity.ts";
 import {
   DurableRateLimiter,
   getClientIP,
@@ -120,8 +121,15 @@ export async function handleWaitlistSignup(
         request.headers.get("user-agent") || "unknown"
       ),
     };
-
-    await env.WAITLIST.put(email, JSON.stringify(entry), { metadata: entry });
+    const claim = await putIfAbsent(
+      env.IDENTITY,
+      `waitlist:${email}`,
+      JSON.stringify(entry)
+    );
+    await materializeClaim(env.IDENTITY, `waitlist:${email}`, "waitlist");
+    if (!claim.created) {
+      return jsonResponse({ message: "You're already on the waitlist!" }, 409);
+    }
 
     return jsonResponse({ message: "Successfully added to waitlist!" }, 201);
   } catch (error) {

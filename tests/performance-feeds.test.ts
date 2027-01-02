@@ -33,6 +33,12 @@ const mockEnv = {
       await new Promise((resolve) => setTimeout(resolve, DELAY_MS));
       return mockData.get(key) || null;
     },
+    list: () =>
+      Promise.resolve({
+        cursor: "",
+        keys: [],
+        list_complete: true,
+      }),
   },
   JWT_SECRET,
 } as unknown as Parameters<typeof handleListFeeds>[1];

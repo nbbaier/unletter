@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
-import {
-  handleInboundWebhook,
-  MAX_EMAILS_PER_FEED,
-} from "../routes/webhook.ts";
+import { readFeedEmailIds } from "../lib/feed-index.ts";
+import { MAX_EMAILS_PER_FEED } from "../lib/limits.ts";
+import { handleInboundWebhook } from "../routes/webhook.ts";
 import { createMockEnv } from "./utils.ts";
 
-function createWebhookPayload(emailId: string, feedId: string) {
+function createWebhookPayload(
+  emailId: string,
+  feedId: string,
+  receivedAt = new Date().toISOString()
+) {
   return {
     email: {
       from: {
@@ -17,7 +20,7 @@ function createWebhookPayload(emailId: string, feedId: string) {
         htmlBody: `<p>HTML ${emailId}</p>`,
         textBody: `Plain text ${emailId}`,
       },
-      receivedAt: new Date().toISOString(),
+      receivedAt,
       recipient: `${feedId}@unletter.app`,
       subject: `Subject ${emailId}`,
       to: {
@@ -76,10 +79,7 @@ describe("Webhook Routes", () => {
     const secondData = await secondResponse.json();
     expect(secondData.duplicate).toBe(true);
 
-    const emailListRaw = await env.DATA.get(`feed:${feedId}:emails`);
-    const emailList = emailListRaw
-      ? (JSON.parse(emailListRaw) as string[])
-      : [];
+    const emailList = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
     expect(emailList).toEqual(["email-duplicate"]);
   });
 
@@ -90,7 +90,11 @@ describe("Webhook Routes", () => {
 
     const totalEmails = MAX_EMAILS_PER_FEED + 5;
     for (let index = 0; index < totalEmails; index += 1) {
-      const payload = createWebhookPayload(`email-${index}`, feedId);
+      const payload = createWebhookPayload(
+        `email-${index}`,
+        feedId,
+        new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString()
+      );
       // biome-ignore lint/performance/noAwaitInLoops: sequential ingestion required for retention test
       const response = await handleInboundWebhook(
         createWebhookRequest(payload, env.WEBHOOK_SECRET),
@@ -99,10 +103,7 @@ describe("Webhook Routes", () => {
       expect(response.status).toBe(200);
     }
 
-    const emailListRaw = await env.DATA.get(`feed:${feedId}:emails`);
-    const emailList = emailListRaw
-      ? (JSON.parse(emailListRaw) as string[])
-      : [];
+    const emailList = await readFeedEmailIds(env.DATA, env.IDENTITY, feedId);
 
     expect(emailList.length).toBe(MAX_EMAILS_PER_FEED);
     expect(emailList[0]).toBe(`email-${totalEmails - 1}`);
@@ -112,6 +113,24 @@ describe("Webhook Routes", () => {
     const retainedBoundaryEmail = await env.DATA.get("email:email-5");
     expect(staleEmail).toBeNull();
     expect(retainedBoundaryEmail).toBeTruthy();
+  });
+
+  it("returns a CORS error when publishing fails", async () => {
+    const env = createMockEnv();
+    const feedId = "feed-error";
+    await seedFeed(env, feedId);
+    env.DATA.get = () => Promise.reject(new Error("kv down"));
+
+    const response = await handleInboundWebhook(
+      createWebhookRequest(
+        createWebhookPayload("email-error", feedId),
+        env.WEBHOOK_SECRET
+      ),
+      env
+    );
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
   });
 
   it("should reject invalid webhook token", async () => {

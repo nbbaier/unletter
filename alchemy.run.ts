@@ -33,6 +33,10 @@ const rateLimiterDO = DurableObjectNamespace("rate-limiter", {
   className: "RateLimiterDO",
 });
 
+const identityDO = DurableObjectNamespace("identity", {
+  className: "IdentityDO",
+});
+
 export const worker = await Worker("worker", {
   adopt: true,
   bindings: {
@@ -42,6 +46,7 @@ export const worker = await Worker("worker", {
     APP_BASE_URL: process.env.APP_BASE_URL || "https://unletter.app",
     ASSETS: staticAssets,
     DATA: dataKV,
+    IDENTITY: identityDO,
     INBOUND_EMAIL_DOMAIN: process.env.INBOUND_EMAIL_DOMAIN || "unletter.app",
     JWT_SECRET: alchemy.secret(
       process.env.JWT_SECRET || "change-me-in-production"

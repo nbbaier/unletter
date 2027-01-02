@@ -1,4 +1,6 @@
 import type { worker } from "../../alchemy.run.ts";
+import { feedDeletingKey } from "../lib/feed-index.ts";
+import { readFeedIndex } from "../lib/identity.ts";
 import { cssTokens, fontStack, googleFontsUrl } from "../lib/tokens.ts";
 import type { StoredEmail } from "../types.ts";
 
@@ -22,14 +24,22 @@ export async function handleWebView(
 ): Promise<Response> {
   try {
     // Get email
-    const emailData = await env.DATA.get(`email:${emailId}`);
-    if (!emailData) {
+    const [emailData, feedData, deleting] = await Promise.all([
+      env.DATA.get(`email:${emailId}`),
+      env.DATA.get(`feed:${feedId}`),
+      env.DATA.get(feedDeletingKey(feedId)),
+    ]);
+    const lifecycle = await readFeedIndex(env.IDENTITY, feedId);
+    if (
+      !(emailData && feedData) ||
+      deleting ||
+      lifecycle.status === "deleted"
+    ) {
       return new Response("Email not found", { status: 404 });
     }
 
     const email: StoredEmail = JSON.parse(emailData);
 
-    // Verify email belongs to this feed
     if (email.feedId !== feedId) {
       return new Response("Email not found", { status: 404 });
     }
